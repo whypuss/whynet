@@ -1,4 +1,4 @@
-# WhyNet v2.1 Wire Protocol Specification (`WhyTLS` + `Stealth-UDP`)
+# WhyNet v2.1 Wire Protocol Specification (`WhyTLS` + `WhyUDP`)
 
 This document specifies the complete wire format of **WhyNet v2.1**, enabling clean-room implementations in Go, Rust, C/C++, Swift, or Kotlin.
 
@@ -15,7 +15,7 @@ WhyNet binds two independent encrypted transport planes under a single 16-byte *
    - **Zero-Extra-RTT Pipelined Handshake**: Immediately sends a padded binary `TypeHello` frame inside TLS 1.3 and pipelines `TypeOpenTCP` without waiting for an HTTP Upgrade round-trip.
    - **Dynamic 1–4 Parallel Connection Pool**: Multiple WhyTLS TCP connections attach to the same `SessionID`, eliminating single-TCP Head-of-Line (HoL) blocking.
 
-2. **Stealth-UDP Plane (QUIC)**:
+2. **WhyUDP Plane (QUIC)**:
    - Wraps the raw UDP socket in **`StealthPacketConn`** (19-byte outer header mimicking QUIC 1-RTT Short Header packets `01xxxxxx`).
    - **Full Long-Header Masking + Random Tail Padding**: QUIC `Initial` / `Handshake` packets (`firstByte & 0x80 != 0`) are 100% XOR-masked and padded (+16..64B), preventing passive DPI from decrypting RFC 9001 Initial keys to inspect SNI, ALPN, or certificates.
    - **Zero-Double-Encryption Bulk Path**: QUIC 1-RTT data packets (`firstByte & 0x80 == 0`) mask only their first 30 header bytes; payloads remain single-encrypted by QUIC's native TLS 1.3 AEAD.
@@ -63,7 +63,7 @@ Before sending a TLS 1.3 `ClientHello`:
 
 ---
 
-## 4. Stealth-UDP (`StealthPacketConn`) Wire Framing
+## 4. WhyUDP (`StealthPacketConn`) Wire Framing
 
 Derive key once per process:
 ```text

@@ -22,11 +22,11 @@ func main() {
 	defer targetLn.Close()
 	go func() {
 		_ = http.Serve(targetLn, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte("Hello from embedded WhyNet v2.1 (WhyTLS + Stealth-UDP)!"))
+			_, _ = w.Write([]byte("Hello from embedded WhyNet v2.1 (WhyTLS + WhyUDP)!"))
 		}))
 	}()
 
-	// 2. Start an embedded WhyNet v2.1 server (Zero-SNI WhyTLS + Stealth-UDP).
+	// 2. Start an embedded WhyNet v2.1 server (Zero-SNI WhyTLS + WhyUDP).
 	token, _ := proto.GenerateToken(16)
 	srv, err := whynet.NewServer(&proto.ServerConfig{
 		Listen: "127.0.0.1:0",
@@ -71,6 +71,6 @@ func main() {
 
 	tlsSt, udpSt, _ := dialer.Stats()
 	fmt.Printf("Response: %s\n", string(body))
-	fmt.Printf("Telemetry: WhyTLS_Healthy=%v (Tx=%dB) | StealthUDP_Healthy=%v (Tx=%dB)\n",
+	fmt.Printf("Telemetry: WhyTLS_Healthy=%v (Tx=%dB) | WhyUDP_Healthy=%v (Tx=%dB)\n",
 		tlsSt.Healthy, tlsSt.BytesTx, udpSt.Healthy, udpSt.BytesTx)
 }

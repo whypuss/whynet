@@ -1,8 +1,8 @@
-# WhyNet (`WhyTLS` + `Stealth-UDP`)
+# WhyNet (`WhyTLS` + `WhyUDP`)
 
-**WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，把 **WhyTLS（零 SNI、幽靈前門零證書洩漏、1–4 條並行 TLS 1.3 連線池、每會話動態隨機填充曲線）** 與 **Stealth-UDP（1-RTT 掩碼偽裝 + 100% 靜默防探測 QUIC）** 綁定在同一個會話之下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**。
+**WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，把 **WhyTLS（零 SNI、幽靈前門零證書洩漏、1–4 條並行 TLS 1.3 連線池、每會話動態隨機填充曲線）** 與 **WhyUDP（1-RTT 掩碼偽裝 + 100% 靜默防探測 QUIC）** 綁定在同一個會話之下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**。
 
-**WhyNet** is a next-generation dual-plane censorship-resistant proxy protocol and embeddable Go SDK combining **WhyTLS (Zero-SNI Ghost-TCP with 1–4 parallel TLS 1.3 connection pooling & per-session dynamic padding curves)** and **Stealth-UDP (QUIC-1RTT header masking + zero-response silent-drop anti-probing)** with instant bidirectional **TCP ↔ UDP failover**.
+**WhyNet** is a next-generation dual-plane censorship-resistant proxy protocol and embeddable Go SDK combining **WhyTLS (Zero-SNI Ghost-TCP with 1–4 parallel TLS 1.3 connection pooling & per-session dynamic padding curves)** and **WhyUDP (QUIC-1RTT header masking + zero-response silent-drop anti-probing)** with instant bidirectional **TCP ↔ UDP failover**.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/whypuss/whynet.svg)](https://pkg.go.dev/github.com/whypuss/whynet)
 [![CI](https://github.com/whypuss/whynet/actions/workflows/ci.yml/badge.svg)](https://github.com/whypuss/whynet/actions/workflows/ci.yml)
@@ -14,12 +14,12 @@
 
 - **零域名、零第三方 SNI 依賴（Zero-Domain & Zero-SNI）**：像 AnyTLS / Hysteria2 一樣裸 IP 一鍵出節點（無需購買域名、不依賴 REALITY 借用第三方網站、無 SNI 黑名單與機房 ASN 撞車風險，完美適配普通 VPS 與 LXC/NAT 小雞）。
 - **雙向 TCP ↔ UDP 零等待互備（Instant Bidirectional Failover）**：
-  - TCP 端口被封 / 丟包 → **0ms 自動走 Stealth-UDP (QUIC)**；
+  - TCP 端口被封 / 丟包 → **0ms 自動走 WhyUDP (QUIC)**；
   - UDP 端口被封 / 晚高峰 ISP QoS 限速 → **0ms 自動切回並行 WhyTLS (TCP) 連線池**；
   - 支援 **同端口（TCP+UDP 共用同一端口）** 或 **獨立端口（`?udpPort=` 分開端口）**。
 - **抗主動探測與重放攻擊（Anti-Probing & Anti-Replay）**：
   - **WhyTLS 幽靈前門（Ghost Gate）**：在 TLS 1.3 `ClientHello.legacy_session_id` 嵌入 32 位元組不可區分隨機 HMAC + 10 分鐘 Nonce 防重放快取 + LXC 記憶體內虛擬 UTC 時鐘校準；未授權探測與重放包**絕不回傳 `ServerHello` 與自簽證書**（0 bytes 幽靈黑洞）。
-  - **Stealth-UDP 靜默防探測**：QUIC Initial/Handshake 全包掩碼 + 隨機尾填充（隱藏 SNI/ALPN/證書），1-RTT 數據包僅掩碼前 30 位元組頭部（零二次加密損耗）；未授權 UDP 探測包 **100% 靜默丟棄**。
+  - **WhyUDP 靜默防探測**：QUIC Initial/Handshake 全包掩碼 + 隨機尾填充（隱藏 SNI/ALPN/證書），1-RTT 數據包僅掩碼前 30 位元組頭部（零二次加密損耗）；未授權 UDP 探測包 **100% 靜默丟棄**。
 - **抗 TLS-in-TLS 且不掉速（Dynamic Padding + Gigabit Bulk Path）**：
   - 每次會話由 `HMAC(Token, SessionID)` 派生獨一無二的隨機填充曲線與首包不等長切片（僅作用於每條新流前 6–10 個握手包）；後續大流量幀 **0 Padding 全速直通**（Loopback 雙工實測 `hybrid` **2450+ Mbps**、`whytls` **1670+ Mbps**）。
 - **極簡嵌入第三方內核與客戶端（Drop-in Core & Mobile SDK）**：
@@ -33,7 +33,7 @@
 flowchart LR
     App["Core / App\n(sing-box, mihomo, Mobile VPN)"] --> Dialer["whynet.Dialer\n(ReorderBuffer + QoS Scheduler)"]
     Dialer -->|"WhyTLS Pool (1..4 TCP)\nChrome uTLS + Zero-SNI\n32B SessionID Ghost HMAC"| Gate["WhyTLS Ghost Gate\n(0-Cert-Leak + Anti-Replay)"]
-    Dialer -->|"Stealth-UDP (QUIC)\n19B 1-RTT Mask + 8B MAC"| UDPGate["StealthPacketConn\n(100% Silent Drop Probers)"]
+    Dialer -->|"WhyUDP (QUIC)\n19B 1-RTT Mask + 8B MAC"| UDPGate["StealthPacketConn\n(100% Silent Drop Probers)"]
     Gate --> Sess["Server Unified Session"]
     UDPGate --> Sess
     Sess --> Target["Target TCP / Full-Cone UDP\n(or Core Inbound Router)"]
@@ -73,7 +73,7 @@ func main() {
 	// 可選：掛載底層 Socket 保護（如 Android VpnService.protect(fd) 或前置代理鏈）
 	// d.SetSocketHooks(customDialTCP, customListenUDP)
 
-	// 1. 代理任意 TCP 連線（自動走 Stealth-UDP <-> WhyTLS 並行池互備）
+	// 1. 代理任意 TCP 連線（自動走 WhyUDP <-> WhyTLS 並行池互備）
 	hc := &http.Client{
 		Transport: &http.Transport{DialContext: d.DialContext},
 	}

@@ -14,7 +14,7 @@ go get github.com/whypuss/whynet@latest
 
 ## 2. Minimal Outbound Integration (20 Lines)
 
-`whynet.Dialer` manages lazy connection setup, bidirectional **WhyTLS (TCP) ↔ Stealth-UDP (QUIC)** instant failover, 1–4 parallel WhyTLS connection pooling, and automatic session recovery:
+`whynet.Dialer` manages lazy connection setup, bidirectional **WhyTLS (TCP) ↔ WhyUDP (QUIC)** instant failover, 1–4 parallel WhyTLS connection pooling, and automatic session recovery:
 
 ```go
 package main

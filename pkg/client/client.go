@@ -30,7 +30,7 @@ type DialTCPFunc func(ctx context.Context, network, addr string) (net.Conn, erro
 // (returning the raw PacketConn and resolved remote net.Addr).
 type ListenUDPFunc func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error)
 
-// Client maintains a hybrid WhyTLS + Stealth-UDP session to a WhyNet server and exposes
+// Client maintains a hybrid WhyTLS + WhyUDP session to a WhyNet server and exposes
 // both direct Go net.Conn / net.PacketConn dialers and local SOCKS5 / HTTP proxies.
 type Client struct {
 	cfg    *proto.ClientConfig

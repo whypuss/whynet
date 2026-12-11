@@ -1,5 +1,5 @@
 // Package whynet provides the official embeddable Go SDK for the WhyNet v2.1 protocol
-// (WhyTLS Zero-SNI Ghost-TCP Parallel Pool + Stealth-UDP QUIC dual-plane transport).
+// (WhyTLS Zero-SNI Ghost-TCP Parallel Pool + WhyUDP QUIC dual-plane transport).
 //
 // Third-party proxy kernels (sing-box, mihomo/Clash.Meta, Xray-core) and mobile/desktop
 // VPN clients can embed WhyNet outbound/inbound support in under 25 lines of Go:
@@ -40,9 +40,9 @@ const (
 
 // DialerOptions configures an embeddable WhyNet outbound Dialer.
 type DialerOptions struct {
-	// Server is the WhyTLS (TCP) server "host:port" (and default Stealth-UDP address).
+	// Server is the WhyTLS (TCP) server "host:port" (and default WhyUDP address).
 	Server string
-	// UDPServer optionally specifies an independent Stealth-UDP "host:port" (when TCP & UDP use separate ports).
+	// UDPServer optionally specifies an independent WhyUDP "host:port" (when TCP & UDP use separate ports).
 	UDPServer string
 	// Token is the pre-shared WhyNet authentication key.
 	Token string
@@ -77,7 +77,7 @@ func BuildURI(cfg proto.ClientConfig, remark string) string {
 	return proto.BuildShareURI(cfg, remark)
 }
 
-// NewServer creates an embeddable WhyNet v2.1 (WhyTLS + Stealth-UDP) server.
+// NewServer creates an embeddable WhyNet v2.1 (WhyTLS + WhyUDP) server.
 func NewServer(cfg *proto.ServerConfig, logger *log.Logger) (*server.Server, error) {
 	return server.New(cfg, logger)
 }
@@ -290,7 +290,7 @@ func (d *Dialer) Reset() {
 	}
 }
 
-// Stats returns live telemetry for the WhyTLS pool and Stealth-UDP lane.
+// Stats returns live telemetry for the WhyTLS pool and WhyUDP lane.
 func (d *Dialer) Stats() (tlsStats, udpStats transport.LaneStats, connected bool) {
 	d.mu.Lock()
 	c := d.cli

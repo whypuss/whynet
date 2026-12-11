@@ -45,7 +45,7 @@ func TestEmbeddableDialerAndServerSDK(t *testing.T) {
 		}
 	}()
 
-	// 2. Embeddable WhyNet v2.1 server (Zero-SNI WhyTLS + Stealth-UDP)
+	// 2. Embeddable WhyNet v2.1 server (Zero-SNI WhyTLS + WhyUDP)
 	srv, err := whynet.NewServer(&proto.ServerConfig{
 		Listen: "127.0.0.1:0",
 		Token:  "sdk-embed-secret-token",
