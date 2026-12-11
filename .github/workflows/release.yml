@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Test & Build Multi-Arch Binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go Race Tests
+        run: go test -race -v ./...
+
+      - name: Build Cross-Platform Binaries
+        run: |
+          mkdir -p dist
+          TAG="${GITHUB_REF_NAME}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          LDFLAGS="-s -w -X main.Version=${TAG} -X main.GitCommit=${COMMIT}"
+
+          build_one() {
+            local goos=$1 goarch=$2 ext=$3
+            local out="dist/whynet-${goos}-${goarch}${ext}"
+            echo "Building ${out}..."
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$LDFLAGS" -o "$out" ./cmd/whynet
+          }
+
+          build_one linux   amd64 ""
+          build_one linux   arm64 ""
+          build_one linux   arm   ""
+          build_one darwin  amd64 ""
+          build_one darwin  arm64 ""
+          build_one windows amd64 ".exe"
+          build_one windows arm64 ".exe"
+          build_one freebsd amd64 ""
+
+          (cd dist && sha256sum whynet-* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/whynet-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

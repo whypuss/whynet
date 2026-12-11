@@ -1,0 +1,1045 @@
+package transport
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/whypuss/whynet/pkg/proto"
+)
+
+const (
+	// MaxTLSPoolSize caps the number of concurrent parallel WhyTLS connections per session.
+	MaxTLSPoolSize = 4
+
+	// StreamChunkSize is the maximum payload size per DATA frame during stream Write.
+	StreamChunkSize = 32 * 1024
+
+	// MaxQUICDatagramPayload caps raw datagram writes before falling back to framed UDP_DATA.
+	MaxQUICDatagramPayload = 1150
+)
+
+var (
+	ErrNoHealthyLane = errors.New("no healthy transport lane available")
+	ErrSessionClosed = errors.New("whynet session closed")
+)
+
+// OpenTCPHandler is invoked on the server when a client opens a new TCP stream.
+type OpenTCPHandler func(stream *Stream, targetAddr string)
+
+// UDPDataHandler is invoked when a UDP relay packet arrives (via QUIC datagram or framed fallback).
+type UDPDataHandler func(assocID uint32, addr string, payload []byte)
+
+// Session binds a dynamic 1..4 parallel WhyTLS (TCP) connection pool and a Stealth-UDP (QUIC)
+// lane under a single SessionID, providing bidirectional zero-drop TCP <-> UDP failover,
+// zero TCP head-of-line blocking, per-session dynamic anti-TLS-in-TLS padding, and native UDP relay.
+type Session struct {
+	ID       [proto.SessionIDSize]byte
+	IsClient bool
+	Mode     proto.Mode
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	laneMu   sync.RWMutex
+	tlsLanes []*Lane // Parallel WhyTLS connection pool (up to MaxTLSPoolSize)
+	udpLane  *Lane
+
+	stripeCounter atomic.Uint64
+	tlsRR         atomic.Uint64
+	pacer         *Pacer
+
+	padMu      sync.RWMutex
+	padProfile proto.WhyTLSPadProfile
+
+	streamMu     sync.RWMutex
+	streams      map[uint32]*Stream
+	nextStreamID atomic.Uint32
+
+	onOpenTCP OpenTCPHandler
+	onUDPData UDPDataHandler
+	onLaneEnd func(kind LaneKind)
+
+	closed atomic.Bool
+}
+
+// NewSession creates a multi-path WhyNet v2.1 session (WhyTLS Pool + Stealth-UDP).
+func NewSession(
+	parent context.Context,
+	id [proto.SessionIDSize]byte,
+	isClient bool,
+	mode proto.Mode,
+	upMbps uint32,
+	onOpenTCP OpenTCPHandler,
+	onUDPData UDPDataHandler,
+	onLaneEnd func(kind LaneKind),
+) *Session {
+	ctx, cancel := context.WithCancel(parent)
+	if mode == "" {
+		mode = proto.ModeHybrid
+	}
+	s := &Session{
+		ID:         id,
+		IsClient:   isClient,
+		Mode:       mode,
+		ctx:        ctx,
+		cancel:     cancel,
+		pacer:      NewPacer(upMbps),
+		padProfile: proto.DefaultWhyTLSPadProfile(),
+		streams:    make(map[uint32]*Stream),
+		onOpenTCP:  onOpenTCP,
+		onUDPData:  onUDPData,
+		onLaneEnd:  onLaneEnd,
+	}
+	if isClient {
+		s.nextStreamID.Store(1)
+	} else {
+		s.nextStreamID.Store(2)
+	}
+	return s
+}
+
+func (s *Session) SetPadProfile(p proto.WhyTLSPadProfile) {
+	s.padMu.Lock()
+	s.padProfile = p
+	s.padMu.Unlock()
+}
+
+func (s *Session) getPadProfile() proto.WhyTLSPadProfile {
+	s.padMu.RLock()
+	p := s.padProfile
+	s.padMu.RUnlock()
+	return p
+}
+
+func (s *Session) IDHex() string {
+	return hex.EncodeToString(s.ID[:])
+}
+
+// AttachLane attaches a WhyTLS lane into the parallel TLS pool (up to MaxTLSPoolSize)
+// or attaches/hot-replaces the Stealth-UDP lane, starting its background receive loops.
+func (s *Session) AttachLane(lane *Lane) {
+	if s.closed.Load() {
+		_ = lane.Close()
+		return
+	}
+
+	var evicted *Lane
+	s.laneMu.Lock()
+	if lane.Kind == LaneTLS {
+		// Prune unhealthy lanes before appending.
+		alive := s.tlsLanes[:0]
+		for _, l := range s.tlsLanes {
+			if l.IsHealthy() && l != lane {
+				alive = append(alive, l)
+			}
+		}
+		alive = append(alive, lane)
+		if len(alive) > MaxTLSPoolSize {
+			evicted = alive[0]
+			alive = alive[1:]
+		}
+		s.tlsLanes = alive
+	} else {
+		evicted = s.udpLane
+		s.udpLane = lane
+	}
+	s.laneMu.Unlock()
+
+	if evicted != nil && evicted != lane {
+		_ = evicted.Close()
+	}
+
+	go s.readLoop(lane)
+	if lane.HasDatagrams() {
+		go s.datagramReadLoop(lane)
+	}
+}
+
+// TLSLaneCount returns the number of currently healthy parallel WhyTLS lanes.
+func (s *Session) TLSLaneCount() int {
+	s.laneMu.RLock()
+	n := 0
+	for _, l := range s.tlsLanes {
+		if l.IsHealthy() {
+			n++
+		}
+	}
+	s.laneMu.RUnlock()
+	return n
+}
+
+// ActiveStreamCount returns the number of open multiplexed streams.
+func (s *Session) ActiveStreamCount() int {
+	s.streamMu.RLock()
+	n := len(s.streams)
+	s.streamMu.RUnlock()
+	return n
+}
+
+// bestTLSLaneLocked returns the best-scoring healthy WhyTLS lane (breaking ties round-robin
+// so concurrent streams fan out across the entire parallel WhyTLS pool!).
+func (s *Session) pickBestTLSLaneLocked() *Lane {
+	var healthy []*Lane
+	for _, l := range s.tlsLanes {
+		if l.IsHealthy() {
+			healthy = append(healthy, l)
+		}
+	}
+	if len(healthy) == 0 {
+		return nil
+	}
+	if len(healthy) == 1 {
+		return healthy[0]
+	}
+	// Start from round-robin offset and pick the lane with lowest in-flight/RTT score.
+	start := int(s.tlsRR.Add(1) % uint64(len(healthy)))
+	best := healthy[start]
+	bestScore := best.Score()
+	for i := 1; i < len(healthy); i++ {
+		cand := healthy[(start+i)%len(healthy)]
+		if sc := cand.Score(); sc < bestScore {
+			best = cand
+			bestScore = sc
+		}
+	}
+	return best
+}
+
+// StartProbing launches jittered RTT/jitter probing, silent-lane failover reaping,
+// and idle WhyTLS pool auto-shrinking (keeps 1 warm primary lane when idle).
+func (s *Session) StartProbing(interval time.Duration) {
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	go func() {
+		initWait := time.Duration(100+proto.RandIntn(300)) * time.Millisecond
+		t := time.NewTimer(initWait)
+		select {
+		case <-s.ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		s.probeAllLanes(10*time.Second, 0, false)
+
+		for {
+			active := s.ActiveStreamCount() > 0
+
+			var nextWait, minIdle, silentTimeout time.Duration
+			if active {
+				nextWait = time.Duration(2500+proto.RandIntn(3000)) * time.Millisecond
+				minIdle = 2500 * time.Millisecond
+				silentTimeout = 10 * time.Second
+			} else {
+				nextWait = time.Duration(8000+proto.RandIntn(8000)) * time.Millisecond
+				minIdle = 7 * time.Second
+				silentTimeout = 28 * time.Second
+			}
+
+			timer := time.NewTimer(nextWait)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				s.probeAllLanes(silentTimeout, minIdle, !active)
+			}
+		}
+	}()
+}
+
+func (s *Session) probeAllLanes(silentTimeout, minIdle time.Duration, shrinkIdlePool bool) {
+	s.laneMu.RLock()
+	tlsCopy := make([]*Lane, len(s.tlsLanes))
+	copy(tlsCopy, s.tlsLanes)
+	ul := s.udpLane
+	s.laneMu.RUnlock()
+
+	// Auto-shrink extra WhyTLS pool connections (>1) when completely idle for >45s.
+	if shrinkIdlePool && len(tlsCopy) > 1 {
+		for i := 1; i < len(tlsCopy); i++ {
+			if tlsCopy[i].IsHealthy() && tlsCopy[i].IdleDuration() > 45*time.Second {
+				_ = tlsCopy[i].Close()
+			}
+		}
+	}
+
+	all := append(tlsCopy, ul)
+	for _, l := range all {
+		if !l.IsHealthy() {
+			continue
+		}
+		idle := l.IdleDuration()
+		if idle > silentTimeout {
+			_ = l.Close()
+			continue
+		}
+		if minIdle > 0 && idle < minIdle {
+			continue
+		}
+		var ts [8]byte
+		binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+		padLen := 24 + proto.RandIntn(73)
+		ping := &proto.Frame{
+			Version: proto.Version2,
+			Type:    proto.TypePing,
+			Flags:   proto.FlagHighPrio | proto.FlagPadded,
+			Payload: proto.WrapPaddedPayload(ts[:], padLen),
+		}
+		if err := l.WriteFrame(ping); err != nil {
+			_ = l.Close()
+		}
+	}
+}
+
+// LaneSnapshot returns live aggregated telemetry of the WhyTLS pool and Stealth-UDP lane.
+func (s *Session) LaneSnapshot() (tlsStats LaneStats, udpStats LaneStats) {
+	s.laneMu.RLock()
+	tlsCopy := make([]*Lane, len(s.tlsLanes))
+	copy(tlsCopy, s.tlsLanes)
+	ul := s.udpLane
+	s.laneMu.RUnlock()
+
+	tlsStats = LaneStats{Kind: LaneTLS}
+	var minRTT time.Duration
+	for _, tl := range tlsCopy {
+		st := tl.Stats()
+		if st.Healthy {
+			tlsStats.Healthy = true
+			if minRTT == 0 || (st.RTT > 0 && st.RTT < minRTT) {
+				minRTT = st.RTT
+				tlsStats.RTT = st.RTT
+				tlsStats.Jitter = st.Jitter
+			}
+		}
+		tlsStats.InFlight += st.InFlight
+		tlsStats.BytesTx += st.BytesTx
+		tlsStats.BytesRx += st.BytesRx
+		tlsStats.FramesTx += st.FramesTx
+		tlsStats.FramesRx += st.FramesRx
+	}
+	if ul != nil {
+		udpStats = ul.Stats()
+	} else {
+		udpStats = LaneStats{Kind: LaneUDP}
+	}
+	return tlsStats, udpStats
+}
+
+// HasAnyHealthyLane returns true if at least one WhyTLS or Stealth-UDP lane is active.
+func (s *Session) HasAnyHealthyLane() bool {
+	s.laneMu.RLock()
+	ok := s.udpLane.IsHealthy()
+	if !ok {
+		for _, tl := range s.tlsLanes {
+			if tl.IsHealthy() {
+				ok = true
+				break
+			}
+		}
+	}
+	s.laneMu.RUnlock()
+	return ok
+}
+
+// Close closes the session, all streams, and all attached lanes.
+func (s *Session) Close() error {
+	if !s.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	s.cancel()
+
+	s.laneMu.Lock()
+	tlsCopy := s.tlsLanes
+	ul := s.udpLane
+	s.tlsLanes = nil
+	s.udpLane = nil
+	s.laneMu.Unlock()
+
+	for _, tl := range tlsCopy {
+		if tl != nil {
+			_ = tl.Close()
+		}
+	}
+	if ul != nil {
+		_ = ul.Close()
+	}
+
+	s.streamMu.Lock()
+	for id, st := range s.streams {
+		st.closeLocal(ErrSessionClosed)
+		delete(s.streams, id)
+	}
+	s.streamMu.Unlock()
+	return nil
+}
+
+// OpenTCP opens a new multiplexed TCP stream over WhyTLS Pool / Stealth-UDP.
+func (s *Session) OpenTCP(ctx context.Context, targetAddr string) (*Stream, error) {
+	if s.closed.Load() {
+		return nil, ErrSessionClosed
+	}
+	encoded, err := proto.EncodeAddr(targetAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	id := s.nextStreamID.Add(2) - 2
+	st := newStream(s, id)
+	s.streamMu.Lock()
+	s.streams[id] = st
+	s.streamMu.Unlock()
+
+	padProf := s.getPadProfile()
+	// Occasional random decoy chaff frame to break stream-open burst regularity.
+	if padProf.ChaffProb > 0 && proto.RandIntn(100) < padProf.ChaffProb {
+		chaff := make([]byte, 32+proto.RandIntn(160))
+		_ = s.sendFrame(ctx, &proto.Frame{
+			Version: proto.Version2,
+			Type:    proto.TypePad,
+			Payload: chaff,
+		}, false)
+	}
+
+	openPad := padProf.MinPad + proto.RandIntn(129)
+	openFrame := &proto.Frame{
+		Version:  proto.Version2,
+		Type:     proto.TypeOpenTCP,
+		Flags:    proto.FlagHighPrio | proto.FlagPadded,
+		StreamID: id,
+		Seq:      0,
+		Payload:  proto.WrapPaddedPayload(encoded, openPad),
+	}
+	if err := s.sendFrame(ctx, openFrame, false); err != nil {
+		s.removeStream(id)
+		return nil, err
+	}
+
+	select {
+	case err := <-st.openAckCh:
+		if err != nil {
+			s.removeStream(id)
+			return nil, err
+		}
+		return st, nil
+	case <-ctx.Done():
+		s.removeStream(id)
+		_ = s.sendFrame(context.Background(), &proto.Frame{
+			Version:  proto.Version2,
+			Type:     proto.TypeRst,
+			StreamID: id,
+		}, false)
+		return nil, ctx.Err()
+	case <-s.ctx.Done():
+		s.removeStream(id)
+		return nil, ErrSessionClosed
+	}
+}
+
+// SendUDP transmits a UDP relay datagram using QUIC Datagrams when available,
+// falling back seamlessly to framed TypeUDPData over any healthy WhyTLS lane.
+func (s *Session) SendUDP(ctx context.Context, assocID uint32, targetAddr string, payload []byte) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	packed, err := proto.EncodeUDPPacket(assocID, targetAddr, payload)
+	if err != nil {
+		return err
+	}
+
+	if s.Mode != proto.ModeTLS && len(packed) <= MaxQUICDatagramPayload {
+		s.laneMu.RLock()
+		ul := s.udpLane
+		s.laneMu.RUnlock()
+		if ul.HasDatagrams() {
+			if err := ul.SendDatagram(packed); err == nil {
+				return nil
+			}
+		}
+	}
+
+	f := &proto.Frame{
+		Version: proto.Version2,
+		Type:    proto.TypeUDPData,
+		Flags:   proto.FlagHighPrio,
+		Payload: packed,
+	}
+	return s.sendFrame(ctx, f, false)
+}
+
+// sendFrame implements the WhyNet v2.1 Scheduler across the parallel WhyTLS pool and Stealth-UDP.
+func (s *Session) sendFrame(ctx context.Context, f *proto.Frame, _ bool) error {
+	if s.closed.Load() {
+		return ErrSessionClosed
+	}
+	if s.pacer != nil && f.Type == proto.TypeData {
+		if err := s.pacer.Wait(ctx, len(f.Payload)); err != nil {
+			return err
+		}
+	}
+
+	s.laneMu.RLock()
+	tl := s.pickBestTLSLaneLocked()
+	ul := s.udpLane
+	s.laneMu.RUnlock()
+
+	tlsOK := tl.IsHealthy()
+	udpOK := ul.IsHealthy()
+
+	if !tlsOK && !udpOK {
+		return ErrNoHealthyLane
+	}
+
+	// 1. Strict WhyTLS (TCP) mode -> fan out across parallel WhyTLS pool.
+	if s.Mode == proto.ModeTLS {
+		if !tlsOK {
+			return ErrNoHealthyLane
+		}
+		primary := s.pickStreamOrPoolLane(tl, nil, f.StreamID)
+		if err := primary.WriteFrame(f); err == nil {
+			return nil
+		}
+		// Instant failover to another healthy WhyTLS lane in the pool!
+		s.laneMu.RLock()
+		alt := s.pickBestTLSLaneLocked()
+		s.laneMu.RUnlock()
+		if alt.IsHealthy() && alt != primary {
+			return alt.WriteFrame(f)
+		}
+		return ErrNoHealthyLane
+	}
+
+	// 2. UDP-preferred mode with automatic WhyTLS failover.
+	if s.Mode == proto.ModeUDP {
+		if udpOK {
+			if err := ul.WriteFrame(f); err == nil {
+				return nil
+			}
+		}
+		if tlsOK {
+			return tl.WriteFrame(f)
+		}
+		return ErrNoHealthyLane
+	}
+
+	// 3. Single-plane fallback when only one plane is currently alive.
+	if tlsOK && !udpOK {
+		primary := s.pickStreamOrPoolLane(tl, nil, f.StreamID)
+		if err := primary.WriteFrame(f); err == nil {
+			return nil
+		}
+		s.laneMu.RLock()
+		alt := s.pickBestTLSLaneLocked()
+		s.laneMu.RUnlock()
+		if alt.IsHealthy() && alt != primary {
+			return alt.WriteFrame(f)
+		}
+		return ErrNoHealthyLane
+	}
+	if udpOK && !tlsOK {
+		return ul.WriteFrame(f)
+	}
+
+	// Both WhyTLS Pool and Stealth-UDP are healthy!
+
+	// 4. Race mode: explicit dual-path redundancy for extreme lossy networks.
+	if s.Mode == proto.ModeRace {
+		primary, secondary := ul, tl
+		if tl.Score() < ul.Score() {
+			primary, secondary = tl, ul
+		}
+		err1 := primary.WriteFrame(f)
+		dup := *f
+		dup.Flags |= proto.FlagDup
+		err2 := secondary.WriteFrame(&dup)
+		if err1 == nil || err2 == nil {
+			return nil
+		}
+		return err1
+	}
+
+	// 5. Hybrid Smart Primary / Warm-Standby:
+	// - Per-stream exact *Lane affinity (spreads concurrent streams across UDP + WhyTLS pool)
+	// - Automatic QoS evasion when UDP degrades > 1.8x WhyTLS
+	// - Instant zero-drop failover to surviving lane on write error!
+	primary, secondary := s.pickHybridLanes(tl, ul, f.StreamID)
+	if err := primary.WriteFrame(f); err == nil {
+		return nil
+	}
+	if secondary.IsHealthy() {
+		return secondary.WriteFrame(f)
+	}
+	return ErrNoHealthyLane
+}
+
+func (s *Session) pickStreamOrPoolLane(tl, ul *Lane, streamID uint32) *Lane {
+	if streamID != 0 {
+		s.streamMu.RLock()
+		st := s.streams[streamID]
+		s.streamMu.RUnlock()
+		if st != nil {
+			if bound := st.boundLane(); bound.IsHealthy() {
+				if ul == nil && bound.Kind == LaneTLS {
+					return bound
+				}
+				if ul != nil {
+					return bound
+				}
+			}
+			chosen := tl
+			if chosen == nil {
+				chosen = ul
+			}
+			if chosen != nil {
+				st.setBoundLane(chosen)
+			}
+			return chosen
+		}
+	}
+	if tl != nil {
+		return tl
+	}
+	return ul
+}
+
+func (s *Session) pickHybridLanes(tl, ul *Lane, streamID uint32) (primary, secondary *Lane) {
+	if streamID != 0 {
+		s.streamMu.RLock()
+		st := s.streams[streamID]
+		s.streamMu.RUnlock()
+		if st != nil {
+			if bound := st.boundLane(); bound.IsHealthy() {
+				if bound.Kind == LaneUDP {
+					return bound, tl
+				}
+				return bound, ul
+			}
+			p, sec := s.pickWeightedLane(tl, ul)
+			st.setBoundLane(p)
+			return p, sec
+		}
+	}
+	return s.pickWeightedLane(tl, ul)
+}
+
+func (s *Session) pickWeightedLane(tl, ul *Lane) (primary, secondary *Lane) {
+	tScore := tl.Score()
+	uScore := ul.Score()
+
+	// Automatic ISP UDP-QoS evasion: if UDP latency/jitter degrades > 1.8x WhyTLS,
+	// route new streams cleanly over the parallel WhyTLS pool until UDP recovers.
+	if uScore > tScore*1.8 {
+		return tl, ul
+	}
+	if tScore > uScore*1.8 {
+		return ul, tl
+	}
+	total := tScore + uScore
+	udpWeight := int((tScore / total) * 100.0)
+	if udpWeight < 20 {
+		udpWeight = 20
+	} else if udpWeight > 80 {
+		udpWeight = 80
+	}
+
+	slot := int(s.stripeCounter.Add(1) % 100)
+	if slot < udpWeight {
+		return ul, tl
+	}
+	return tl, ul
+}
+
+func (s *Session) readLoop(lane *Lane) {
+	defer func() {
+		_ = lane.Close()
+		s.laneMu.Lock()
+		if lane.Kind == LaneTLS {
+			alive := s.tlsLanes[:0]
+			for _, l := range s.tlsLanes {
+				if l != lane && l.IsHealthy() {
+					alive = append(alive, l)
+				}
+			}
+			s.tlsLanes = alive
+		} else if lane.Kind == LaneUDP && s.udpLane == lane {
+			s.udpLane = nil
+		}
+		anyLeft := s.udpLane.IsHealthy() || len(s.tlsLanes) > 0
+		s.laneMu.Unlock()
+
+		if !anyLeft {
+			// Every lane died: abort stuck streams immediately so caller can recover cleanly.
+			s.streamMu.Lock()
+			for id, st := range s.streams {
+				st.closeLocal(ErrNoHealthyLane)
+				delete(s.streams, id)
+			}
+			s.streamMu.Unlock()
+		}
+		if s.onLaneEnd != nil && !s.closed.Load() {
+			s.onLaneEnd(lane.Kind)
+		}
+	}()
+
+	for {
+		f, err := lane.ReadFrame()
+		if err != nil {
+			return
+		}
+		s.dispatchFrame(lane, f)
+	}
+}
+
+func (s *Session) datagramReadLoop(lane *Lane) {
+	for {
+		b, err := lane.ReceiveDatagram(s.ctx)
+		if err != nil {
+			return
+		}
+		assocID, addr, payload, err := proto.DecodeUDPPacket(b)
+		if err != nil {
+			continue
+		}
+		if s.onUDPData != nil {
+			s.onUDPData(assocID, addr, payload)
+		}
+	}
+}
+
+func (s *Session) dispatchFrame(lane *Lane, f *proto.Frame) {
+	switch f.Type {
+	case proto.TypeHelloAck:
+		// Received pipelined WhyTLS HelloAck; liveness timestamp already updated by ReadFrame.
+		return
+
+	case proto.TypePing:
+		padLen := 24 + proto.RandIntn(73)
+		pong := &proto.Frame{
+			Version: proto.Version2,
+			Type:    proto.TypePong,
+			Flags:   proto.FlagHighPrio | proto.FlagPadded,
+			Payload: proto.WrapPaddedPayload(f.Payload, padLen),
+		}
+		_ = lane.WriteFrame(pong)
+
+	case proto.TypePad:
+		return
+
+	case proto.TypePong:
+		if len(f.Payload) == 8 {
+			sent := int64(binary.BigEndian.Uint64(f.Payload))
+			rtt := time.Duration(time.Now().UnixNano() - sent)
+			lane.RecordRTT(rtt)
+		}
+
+	case proto.TypeOpenTCP:
+		s.streamMu.Lock()
+		if _, exists := s.streams[f.StreamID]; exists {
+			s.streamMu.Unlock()
+			return
+		}
+		st := newStream(s, f.StreamID)
+		st.setBoundLane(lane)
+		s.streams[f.StreamID] = st
+		s.streamMu.Unlock()
+
+		addr, _, err := proto.DecodeAddr(f.Payload)
+		if err != nil {
+			s.sendOpenAck(f.StreamID, err)
+			s.removeStream(f.StreamID)
+			return
+		}
+		if s.onOpenTCP != nil {
+			go s.onOpenTCP(st, addr)
+		} else {
+			s.sendOpenAck(f.StreamID, errors.New("tcp handler not configured"))
+			s.removeStream(f.StreamID)
+		}
+
+	case proto.TypeOpenAck:
+		s.streamMu.RLock()
+		st := s.streams[f.StreamID]
+		s.streamMu.RUnlock()
+		if st == nil {
+			return
+		}
+		var ackErr error
+		if len(f.Payload) == 0 || f.Payload[0] != 0 {
+			msg := "open failed"
+			if len(f.Payload) > 1 {
+				msg = string(f.Payload[1:])
+			}
+			ackErr = errors.New(msg)
+		}
+		st.deliverOpenAck(ackErr)
+
+	case proto.TypeData:
+		s.streamMu.RLock()
+		st := s.streams[f.StreamID]
+		s.streamMu.RUnlock()
+		if st == nil {
+			return
+		}
+		if err := st.rb.Push(f.Seq, f.Payload); err != nil && errors.Is(err, proto.ErrReorderOverflow) {
+			st.closeLocal(err)
+			s.removeStream(f.StreamID)
+		}
+
+	case proto.TypeFin:
+		s.streamMu.RLock()
+		st := s.streams[f.StreamID]
+		s.streamMu.RUnlock()
+		if st != nil {
+			st.rb.PushFin(f.Seq)
+		}
+
+	case proto.TypeRst:
+		s.streamMu.RLock()
+		st := s.streams[f.StreamID]
+		s.streamMu.RUnlock()
+		if st != nil {
+			st.closeLocal(io.ErrUnexpectedEOF)
+			s.removeStream(f.StreamID)
+		}
+
+	case proto.TypeUDPData:
+		assocID, addr, payload, err := proto.DecodeUDPPacket(f.Payload)
+		if err != nil {
+			return
+		}
+		if s.onUDPData != nil {
+			s.onUDPData(assocID, addr, payload)
+		}
+	}
+}
+
+func (s *Session) sendOpenAck(streamID uint32, dialErr error) {
+	var payload []byte
+	if dialErr == nil {
+		payload = []byte{0}
+	} else {
+		msg := dialErr.Error()
+		if len(msg) > 256 {
+			msg = msg[:256]
+		}
+		payload = append([]byte{1}, []byte(msg)...)
+	}
+	padProf := s.getPadProfile()
+	ackPad := padProf.MinPad + proto.RandIntn(129)
+	_ = s.sendFrame(s.ctx, &proto.Frame{
+		Version:  proto.Version2,
+		Type:     proto.TypeOpenAck,
+		Flags:    proto.FlagHighPrio | proto.FlagPadded,
+		StreamID: streamID,
+		Payload:  proto.WrapPaddedPayload(payload, ackPad),
+	}, false)
+}
+
+// SendOpenAck lets the server TCP handler acknowledge a stream open request.
+func (s *Session) SendOpenAck(streamID uint32, dialErr error) {
+	s.sendOpenAck(streamID, dialErr)
+}
+
+func (s *Session) removeStream(id uint32) {
+	s.streamMu.Lock()
+	delete(s.streams, id)
+	s.streamMu.Unlock()
+}
+
+// Stream is a bidirectional ordered byte stream multiplexed across the Session's
+// parallel WhyTLS pool and Stealth-UDP lane. Implements net.Conn natively so
+// third-party proxy cores (sing-box, mihomo, Xray, net/http) can use it directly.
+type Stream struct {
+	ID      uint32
+	session *Session
+	rb      *proto.ReorderBuffer
+
+	writeMu    sync.Mutex
+	nextSeq    uint32
+	framesSent uint32
+	writeDone  bool
+	closed     atomic.Bool
+	lanePtr    atomic.Pointer[Lane]
+	writeDL    atomic.Int64 // UnixNano, 0 = no deadline
+
+	ackOnce   sync.Once
+	openAckCh chan error
+}
+
+var _ net.Conn = (*Stream)(nil)
+
+func (st *Stream) boundLane() *Lane {
+	return st.lanePtr.Load()
+}
+
+func (st *Stream) setBoundLane(l *Lane) {
+	st.lanePtr.Store(l)
+}
+
+func newStream(s *Session, id uint32) *Stream {
+	return &Stream{
+		ID:        id,
+		session:   s,
+		rb:        proto.NewReorderBuffer(),
+		nextSeq:   1,
+		openAckCh: make(chan error, 1),
+	}
+}
+
+func (st *Stream) deliverOpenAck(err error) {
+	st.ackOnce.Do(func() {
+		st.openAckCh <- err
+	})
+}
+
+func (st *Stream) Read(p []byte) (int, error) {
+	return st.rb.Read(p)
+}
+
+func (st *Stream) Write(p []byte) (int, error) {
+	if st.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
+
+	if st.writeDone || st.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	if wdl := st.writeDL.Load(); wdl > 0 && time.Now().UnixNano() >= wdl {
+		return 0, os.ErrDeadlineExceeded
+	}
+
+	padProf := st.session.getPadProfile()
+	written := 0
+	for len(p) > 0 {
+		chunkLen := len(p)
+		if chunkLen > StreamChunkSize {
+			chunkLen = StreamChunkSize
+		}
+
+		// WhyTLS Dynamic First-Packet Uneven Splitting:
+		// On ~50% of sessions, split an initial handshake-sized write (400..1500B, e.g. inner TLS ClientHello)
+		// into 2 unevenly-sized padded frames to destroy inner TLS handshake length signatures.
+		if st.framesSent == 0 && padProf.SplitFirst && chunkLen >= 400 && chunkLen <= 1500 {
+			splitAt := 120 + proto.RandIntn(chunkLen-240)
+			if splitAt > 80 && splitAt < chunkLen-80 {
+				chunkLen = splitAt
+			}
+		}
+
+		chunk := make([]byte, chunkLen)
+		copy(chunk, p[:chunkLen])
+
+		seq := st.nextSeq
+		st.nextSeq++
+		fIdx := st.framesSent
+		st.framesSent++
+
+		flags := byte(0)
+		payload := chunk
+		// Per-session dynamic Anti-TLS-in-TLS Padding (first StopFrames only; ZERO bulk overhead after!).
+		if fIdx < padProf.StopFrames && chunkLen >= 80 && chunkLen <= 2048 {
+			span := padProf.MaxPad - padProf.MinPad
+			if span < 32 {
+				span = 32
+			}
+			padLen := padProf.MinPad + proto.RandIntn(span)
+			if chunkLen > 900 && padLen > 160 {
+				padLen = 48 + proto.RandIntn(113) // Stay MTU-friendly for QUIC
+			}
+			payload = proto.WrapPaddedPayload(chunk, padLen)
+			flags |= proto.FlagPadded
+		}
+
+		f := &proto.Frame{
+			Version:  proto.Version2,
+			Type:     proto.TypeData,
+			Flags:    flags,
+			StreamID: st.ID,
+			Seq:      seq,
+			Payload:  payload,
+		}
+		if err := st.session.sendFrame(st.session.ctx, f, false); err != nil {
+			return written, fmt.Errorf("whynet stream %d write: %w", st.ID, err)
+		}
+		written += chunkLen
+		p = p[chunkLen:]
+	}
+	return written, nil
+}
+
+// CloseWrite sends a FIN frame carrying the exact final sequence number.
+func (st *Stream) CloseWrite() error {
+	st.writeMu.Lock()
+	if st.writeDone {
+		st.writeMu.Unlock()
+		return nil
+	}
+	st.writeDone = true
+	finSeq := st.nextSeq
+	st.writeMu.Unlock()
+
+	return st.session.sendFrame(st.session.ctx, &proto.Frame{
+		Version:  proto.Version2,
+		Type:     proto.TypeFin,
+		Flags:    proto.FlagEOF,
+		StreamID: st.ID,
+		Seq:      finSeq,
+	}, false)
+}
+
+func (st *Stream) closeLocal(err error) {
+	st.closed.Store(true)
+	st.rb.CloseWithError(err)
+	st.deliverOpenAck(err)
+}
+
+func (st *Stream) Close() error {
+	_ = st.CloseWrite()
+	st.closed.Store(true)
+	st.rb.CloseWithError(io.EOF)
+	st.session.removeStream(st.ID)
+	return nil
+}
+
+// ReorderStats returns deduplication and out-of-order reassembly counts for diagnostics.
+func (st *Stream) ReorderStats() (duplicates, outOfOrder uint64) {
+	return st.rb.Stats()
+}
+
+func (st *Stream) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func (st *Stream) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func (st *Stream) SetDeadline(t time.Time) error {
+	_ = st.SetReadDeadline(t)
+	return st.SetWriteDeadline(t)
+}
+
+func (st *Stream) SetReadDeadline(t time.Time) error {
+	st.rb.SetReadDeadline(t)
+	return nil
+}
+
+func (st *Stream) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() {
+		st.writeDL.Store(0)
+	} else {
+		st.writeDL.Store(t.UnixNano())
+	}
+	return nil
+}

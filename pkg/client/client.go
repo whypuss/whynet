@@ -1,0 +1,883 @@
+package client
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/whypuss/whynet/pkg/proto"
+	"github.com/whypuss/whynet/pkg/transport"
+)
+
+// DialTCPFunc optionally overrides how the client dials its outer TCP socket to the WhyNet server
+// (e.g. Android VpnService.protect(fd), iOS NEPacketTunnelProvider, sing-box detour, or mihomo proxy chain).
+type DialTCPFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// ListenUDPFunc optionally overrides how the client opens its outer UDP PacketConn to the WhyNet server
+// (returning the raw PacketConn and resolved remote net.Addr).
+type ListenUDPFunc func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error)
+
+// Client maintains a hybrid WhyTLS + Stealth-UDP session to a WhyNet server and exposes
+// both direct Go net.Conn / net.PacketConn dialers and local SOCKS5 / HTTP proxies.
+type Client struct {
+	cfg    *proto.ClientConfig
+	logger *log.Logger
+
+	dialTCPFn   DialTCPFunc
+	listenUDPFn ListenUDPFunc
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	session *transport.Session
+
+	socksLn net.Listener
+	httpLn  net.Listener
+
+	udpMu       sync.RWMutex
+	udpAssocs   map[uint32]*clientUDPAssoc
+	pktConns    map[uint32]*virtualPacketConn
+	nextAssocID atomic.Uint32
+
+	redialTLSCh chan struct{}
+	redialUDPCh chan struct{}
+	scalingTLS  atomic.Bool
+}
+
+type clientUDPAssoc struct {
+	id         uint32
+	conn       *net.UDPConn
+	clientAddr *net.UDPAddr
+	mu         sync.Mutex
+}
+
+// New creates a WhyNet hybrid client.
+func New(cfg *proto.ClientConfig, logger *log.Logger) (*Client, error) {
+	if logger == nil {
+		logger = log.Default()
+	}
+	if cfg.Mode == "" {
+		cfg.Mode = proto.ModeHybrid
+	}
+	sessID, err := proto.NewSessionID()
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		cfg:         cfg,
+		logger:      logger,
+		ctx:         ctx,
+		cancel:      cancel,
+		udpAssocs:   make(map[uint32]*clientUDPAssoc),
+		pktConns:    make(map[uint32]*virtualPacketConn),
+		redialTLSCh: make(chan struct{}, 1),
+		redialUDPCh: make(chan struct{}, 1),
+	}
+
+	c.session = transport.NewSession(
+		ctx,
+		sessID,
+		true,
+		cfg.Mode,
+		cfg.UpMbps,
+		nil,
+		c.handleServerUDP,
+		c.onLaneEnded,
+	)
+	c.session.SetPadProfile(proto.NewWhyTLSPadProfile(cfg.Token, sessID))
+	return c, nil
+}
+
+// SetDialTCP installs a custom underlying TCP socket dialer (e.g. VpnService.protect or proxy chain).
+func (c *Client) SetDialTCP(fn DialTCPFunc) {
+	c.dialTCPFn = fn
+}
+
+// SetListenUDP installs a custom underlying UDP PacketConn factory (e.g. VpnService.protect or proxy chain).
+func (c *Client) SetListenUDP(fn ListenUDPFunc) {
+	c.listenUDPFn = fn
+}
+
+// DialTCP opens a multiplexed TCP stream (implementing net.Conn) to targetAddr over WhyNet.
+func (c *Client) DialTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
+	c.MaybeScaleWhyTLSPool()
+	return c.session.OpenTCP(ctx, targetAddr)
+}
+
+// ListenPacket creates an in-process full-cone UDP relay net.PacketConn over WhyNet
+// (ready for direct integration into sing-box Outbound.ListenPacket or mihomo PacketConn).
+func (c *Client) ListenPacket() net.PacketConn {
+	assocID := c.nextAssocID.Add(1)
+	pc := &virtualPacketConn{
+		id:     assocID,
+		client: c,
+		rxCh:   make(chan udpRelayMsg, 128),
+		done:   make(chan struct{}),
+	}
+	c.udpMu.Lock()
+	c.pktConns[assocID] = pc
+	c.udpMu.Unlock()
+	return pc
+}
+
+// Session returns the underlying multi-path transport session (for stats & direct tests).
+func (c *Client) Session() *transport.Session {
+	return c.session
+}
+
+func (c *Client) onLaneEnded(kind transport.LaneKind) {
+	if c.ctx.Err() != nil {
+		return
+	}
+	if kind == transport.LaneTLS {
+		// Only trigger redial if our primary WhyTLS pool dropped to 0 healthy lanes.
+		if c.session.TLSLaneCount() == 0 {
+			select {
+			case c.redialTLSCh <- struct{}{}:
+			default:
+			}
+		}
+	} else {
+		select {
+		case c.redialUDPCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// MaybeScaleWhyTLSPool asynchronously grows the parallel WhyTLS connection pool (up to 4 lanes)
+// under multi-stream concurrency, eliminating single-TCP Head-of-Line blocking like AnyTLS.
+func (c *Client) MaybeScaleWhyTLSPool() {
+	tlsCount := c.session.TLSLaneCount()
+	if tlsCount == 0 || tlsCount >= transport.MaxTLSPoolSize {
+		return
+	}
+	active := c.session.ActiveStreamCount()
+	_, udpSt := c.session.LaneSnapshot()
+	needScale := (c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy) && active >= tlsCount*2
+	if !needScale && active >= tlsCount*4 {
+		needScale = true
+	}
+	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.scalingTLS.Store(false)
+		dialCtx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+		defer cancel()
+		_ = c.dialAndAttachTLS(dialCtx)
+	}()
+}
+
+// Connect establishes the initial TLS and/or UDP lanes concurrently (Happy Eyeballs)
+// and launches automatic background lane healing + active RTT probing.
+func (c *Client) Connect(ctx context.Context) error {
+	wantTLS := true
+	wantUDP := c.cfg.Mode != proto.ModeTLS
+
+	type dialRes struct {
+		kind transport.LaneKind
+		err  error
+	}
+	resCh := make(chan dialRes, 2)
+	expected := 0
+
+	if wantTLS {
+		expected++
+		go func() {
+			err := c.dialAndAttachTLS(ctx)
+			resCh <- dialRes{kind: transport.LaneTLS, err: err}
+		}()
+	}
+	if wantUDP {
+		expected++
+		go func() {
+			err := c.dialAndAttachUDP(ctx)
+			resCh <- dialRes{kind: transport.LaneUDP, err: err}
+		}()
+	}
+
+	var tlsErr, udpErr error
+	received := 0
+
+	// True Happy Eyeballs instant failover: return IMMEDIATELY as soon as EITHER
+	// TCP (TLS) OR UDP (QUIC) connects, while the second lane finishes dialing in
+	// the background without blocking!
+	for received < expected {
+		select {
+		case r := <-resCh:
+			received++
+			if r.kind == transport.LaneTLS {
+				tlsErr = r.err
+			} else {
+				udpErr = r.err
+			}
+			if r.err == nil {
+				goto connected
+			}
+		case <-ctx.Done():
+			goto connected
+		}
+	}
+
+connected:
+	if !c.session.HasAnyHealthyLane() {
+		return fmt.Errorf("failed to connect to tcp=%s udp=%s (tls=%v, udp=%v)", c.cfg.Server, c.cfg.EffectiveUDPServer(), tlsErr, udpErr)
+	}
+
+	// Let the slower lane finish connecting in the background; if it fails, trigger redial.
+	if remaining := expected - received; remaining > 0 {
+		go func(rem int) {
+			for i := 0; i < rem; i++ {
+				select {
+				case <-c.ctx.Done():
+					return
+				case r := <-resCh:
+					if r.err != nil {
+						c.onLaneEnded(r.kind)
+					}
+				}
+			}
+		}(remaining)
+	}
+
+	c.session.StartProbing(3 * time.Second)
+	if wantTLS {
+		go c.redialLoop(transport.LaneTLS, c.redialTLSCh)
+		if tlsErr != nil {
+			c.onLaneEnded(transport.LaneTLS)
+		}
+	}
+	if wantUDP {
+		go c.redialLoop(transport.LaneUDP, c.redialUDPCh)
+		if udpErr != nil {
+			c.onLaneEnded(transport.LaneUDP)
+		}
+	}
+
+	tlsSt, udpSt := c.session.LaneSnapshot()
+	c.logger.Printf("[whynet-client] connected to tcp=%s udp=%s (mode=%s, session=%s, TLS=%v, UDP/QUIC=%v)",
+		c.cfg.Server, c.cfg.EffectiveUDPServer(), c.cfg.Mode, c.session.IDHex()[:12], tlsSt.Healthy, udpSt.Healthy)
+	return nil
+}
+
+func (c *Client) redialLoop(kind transport.LaneKind, ch <-chan struct{}) {
+	backoff := time.Second
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ch:
+		}
+		for {
+			if c.ctx.Err() != nil {
+				return
+			}
+			dialCtx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+			var err error
+			if kind == transport.LaneTLS {
+				err = c.dialAndAttachTLS(dialCtx)
+			} else {
+				err = c.dialAndAttachUDP(dialCtx)
+			}
+			cancel()
+			if err == nil {
+				backoff = time.Second
+				break
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-c.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > 10*time.Second {
+				backoff = 10 * time.Second
+			}
+		}
+	}
+}
+
+type bufferedTLSConn struct {
+	net.Conn
+	br *bufio.Reader
+}
+
+func (b *bufferedTLSConn) Read(p []byte) (int, error) {
+	return b.br.Read(p)
+}
+
+func (c *Client) dialAndAttachTLS(ctx context.Context) error {
+	var rawConn net.Conn
+	var err error
+	if c.dialTCPFn != nil {
+		rawConn, err = c.dialTCPFn(ctx, "tcp", c.cfg.Server)
+	} else {
+		rawDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 15 * time.Second}
+		rawConn, err = rawDialer.DialContext(ctx, "tcp", c.cfg.Server)
+	}
+	if err != nil {
+		return err
+	}
+	// WhyTLS: Zero-SNI Chrome uTLS + hidden 32-byte anti-replay SessionID HMAC!
+	conn, err := proto.DialWhyTLS(ctx, rawConn, c.cfg.SNI, c.cfg.Token, c.cfg.Insecure, c.cfg.PinSHA256)
+	if err != nil {
+		_ = rawConn.Close()
+		return err
+	}
+
+	bucket := proto.CurrentAuthBucket(time.Now())
+	digest := proto.AuthDigest(c.cfg.Token, c.session.ID, bucket)
+	hello := proto.HelloPayload{
+		SessionID:  c.session.ID,
+		TimeBucket: bucket,
+		AuthDigest: digest,
+		Mode:       c.cfg.Mode,
+		UpMbps:     c.cfg.UpMbps,
+		DownMbps:   c.cfg.DownMbps,
+	}
+	// Zero-Extra-RTT Pipelined Binary Hello: write padded TypeHello and attach immediately
+	// without burning a full HTTP/HelloAck round-trip!
+	helloPad := 32 + proto.RandIntn(97)
+	_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	if err := proto.WriteFrame(conn, &proto.Frame{
+		Version: proto.Version2,
+		Type:    proto.TypeHello,
+		Flags:   proto.FlagPadded,
+		Payload: proto.WrapPaddedPayload(proto.EncodeHello(hello), helloPad),
+	}); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	br := bufio.NewReaderSize(conn, 64*1024)
+	lane := transport.NewLane(transport.LaneTLS, &bufferedTLSConn{Conn: conn, br: br}, nil)
+	c.session.AttachLane(lane)
+	return nil
+}
+
+func (c *Client) dialAndAttachUDP(ctx context.Context) error {
+	var basePC net.PacketConn
+	var raddr net.Addr
+	var err error
+	if c.listenUDPFn != nil {
+		basePC, raddr, err = c.listenUDPFn(ctx, c.cfg.EffectiveUDPServer())
+		if err != nil {
+			return err
+		}
+	} else {
+		udpAddr, rerr := net.ResolveUDPAddr("udp", c.cfg.EffectiveUDPServer())
+		if rerr != nil {
+			return rerr
+		}
+		network := "udp4"
+		if udpAddr.IP != nil && udpAddr.IP.To4() == nil {
+			network = "udp6"
+		}
+		rawUDP, lerr := net.ListenUDP(network, nil)
+		if lerr != nil {
+			rawUDP, lerr = net.ListenUDP("udp", nil)
+			if lerr != nil {
+				return lerr
+			}
+		}
+		_ = rawUDP.SetReadBuffer(7 * 1024 * 1024)
+		_ = rawUDP.SetWriteBuffer(7 * 1024 * 1024)
+		basePC = rawUDP
+		raddr = udpAddr
+	}
+
+	stealthPC := proto.NewStealthPacketConn(basePC, c.cfg.Token, false)
+	quicSNI := c.cfg.SNI
+	if quicSNI == "" {
+		quicSNI = "localhost"
+	}
+	tlsConf := proto.BuildClientTLSConfig(quicSNI, c.cfg.Insecure || c.cfg.SNI == "", c.cfg.PinSHA256, []string{"h3"})
+	qconn, err := quic.Dial(ctx, stealthPC, raddr, tlsConf, transport.DefaultQUICConfig())
+	if err != nil {
+		_ = basePC.Close()
+		return err
+	}
+
+	stream, err := qconn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = qconn.CloseWithError(0, "")
+		_ = basePC.Close()
+		return err
+	}
+
+	bucket := proto.CurrentAuthBucket(time.Now())
+	digest := proto.AuthDigest(c.cfg.Token, c.session.ID, bucket)
+	hello := proto.HelloPayload{
+		SessionID:  c.session.ID,
+		TimeBucket: bucket,
+		AuthDigest: digest,
+		Mode:       c.cfg.Mode,
+		UpMbps:     c.cfg.UpMbps,
+		DownMbps:   c.cfg.DownMbps,
+	}
+
+	helloPad := 32 + proto.RandIntn(97)
+	_ = stream.SetDeadline(time.Now().Add(8 * time.Second))
+	if err := proto.WriteFrame(stream, &proto.Frame{
+		Version: proto.Version2,
+		Type:    proto.TypeHello,
+		Flags:   proto.FlagPadded,
+		Payload: proto.WrapPaddedPayload(proto.EncodeHello(hello), helloPad),
+	}); err != nil {
+		_ = qconn.CloseWithError(0, "")
+		_ = basePC.Close()
+		return err
+	}
+	ack, err := proto.ReadFrame(stream)
+	_ = stream.SetDeadline(time.Time{})
+	if err != nil || ack.Type != proto.TypeHelloAck {
+		_ = qconn.CloseWithError(0, "")
+		_ = basePC.Close()
+		return errors.New("quic hello authentication rejected")
+	}
+
+	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
+	lane.SetPacketConn(basePC)
+	c.session.AttachLane(lane)
+	return nil
+}
+
+// StartProxies starts configured local SOCKS5 and HTTP proxy listeners.
+func (c *Client) StartProxies() error {
+	if c.cfg.Socks5Addr != "" {
+		ln, err := net.Listen("tcp", c.cfg.Socks5Addr)
+		if err != nil {
+			return fmt.Errorf("listen socks5 %s: %w", c.cfg.Socks5Addr, err)
+		}
+		c.socksLn = ln
+		go c.acceptSocks5Loop()
+		c.logger.Printf("[whynet-client] SOCKS5 (TCP+UDP) listening on %s", ln.Addr().String())
+	}
+	if c.cfg.HTTPAddr != "" {
+		ln, err := net.Listen("tcp", c.cfg.HTTPAddr)
+		if err != nil {
+			return fmt.Errorf("listen http %s: %w", c.cfg.HTTPAddr, err)
+		}
+		c.httpLn = ln
+		go c.acceptHTTPLoop()
+		c.logger.Printf("[whynet-client] HTTP/HTTPS proxy listening on %s", ln.Addr().String())
+	}
+	return nil
+}
+
+func (c *Client) Socks5Addr() string {
+	if c.socksLn != nil {
+		return c.socksLn.Addr().String()
+	}
+	return ""
+}
+
+func (c *Client) HTTPAddr() string {
+	if c.httpLn != nil {
+		return c.httpLn.Addr().String()
+	}
+	return ""
+}
+
+func (c *Client) Close() error {
+	c.cancel()
+	if c.socksLn != nil {
+		_ = c.socksLn.Close()
+	}
+	if c.httpLn != nil {
+		_ = c.httpLn.Close()
+	}
+	c.udpMu.Lock()
+	for id, a := range c.udpAssocs {
+		_ = a.conn.Close()
+		delete(c.udpAssocs, id)
+	}
+	for id, pc := range c.pktConns {
+		pc.closeInternal()
+		delete(c.pktConns, id)
+	}
+	c.udpMu.Unlock()
+	return c.session.Close()
+}
+
+// --- Local SOCKS5 Server (TCP CONNECT + UDP ASSOCIATE) ---
+
+func (c *Client) acceptSocks5Loop() {
+	for {
+		conn, err := c.socksLn.Accept()
+		if err != nil {
+			if c.ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		go c.handleSocks5(conn)
+	}
+}
+
+func (c *Client) handleSocks5(conn net.Conn) {
+	defer conn.Close()
+	var hdr [2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return
+	}
+	// Reply: version 5, NO AUTH (0x00)
+	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+
+	var req [4]byte
+	if _, err := io.ReadFull(conn, req[:]); err != nil || req[0] != 0x05 {
+		return
+	}
+	cmd := req[1]
+	atyp := req[3]
+
+	targetAddr, err := readSocks5Addr(conn, atyp)
+	if err != nil {
+		return
+	}
+
+	switch cmd {
+	case 0x01: // CONNECT (TCP)
+		c.MaybeScaleWhyTLSPool()
+		dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
+		st, err := c.session.OpenTCP(dialCtx, targetAddr)
+		cancel()
+		if err != nil {
+			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		defer st.Close()
+		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(st, conn)
+			_ = st.CloseWrite()
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(conn, st)
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			}
+		}()
+		wg.Wait()
+
+	case 0x03: // UDP ASSOCIATE
+		c.handleSocks5UDP(conn)
+
+	default:
+		_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	}
+}
+
+func (c *Client) handleSocks5UDP(tcpConn net.Conn) {
+	host, _, _ := net.SplitHostPort(tcpConn.LocalAddr().String())
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(host), Port: 0})
+	if err != nil {
+		_, _ = tcpConn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer udpLn.Close()
+
+	assocID := c.nextAssocID.Add(1)
+	assoc := &clientUDPAssoc{id: assocID, conn: udpLn}
+	c.udpMu.Lock()
+	c.udpAssocs[assocID] = assoc
+	c.udpMu.Unlock()
+	defer func() {
+		c.udpMu.Lock()
+		delete(c.udpAssocs, assocID)
+		c.udpMu.Unlock()
+	}()
+
+	laddr := udpLn.LocalAddr().(*net.UDPAddr)
+	ab, err := proto.EncodeAddr(laddr.String())
+	if err != nil {
+		return
+	}
+	reply := append([]byte{0x05, 0x00, 0x00}, ab...)
+	if _, err := tcpConn.Write(reply); err != nil {
+		return
+	}
+
+	// Read UDP packets from local client until TCP control connection closes.
+	go func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, raddr, rerr := udpLn.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 6 || buf[2] != 0 { // RSV(2) + FRAG(1) must be 0
+				continue
+			}
+			dstAddr, consumed, perr := proto.DecodeAddr(buf[3:n])
+			if perr != nil {
+				continue
+			}
+			assoc.mu.Lock()
+			assoc.clientAddr = raddr
+			assoc.mu.Unlock()
+
+			payload := buf[3+consumed : n]
+			_ = c.session.SendUDP(c.ctx, assocID, dstAddr, payload)
+		}
+	}()
+
+	// Hold open while TCP control stream stays alive.
+	_, _ = io.Copy(io.Discard, tcpConn)
+}
+
+func (c *Client) handleServerUDP(assocID uint32, srcAddr string, payload []byte) {
+	c.udpMu.RLock()
+	vpc := c.pktConns[assocID]
+	assoc := c.udpAssocs[assocID]
+	c.udpMu.RUnlock()
+	if vpc != nil {
+		vpc.enqueue(srcAddr, payload)
+		return
+	}
+	if assoc == nil {
+		return
+	}
+	assoc.mu.Lock()
+	caddr := assoc.clientAddr
+	assoc.mu.Unlock()
+	if caddr == nil {
+		return
+	}
+	ab, err := proto.EncodeAddr(srcAddr)
+	if err != nil {
+		return
+	}
+	pkt := make([]byte, 3+len(ab)+len(payload))
+	copy(pkt[3:3+len(ab)], ab)
+	copy(pkt[3+len(ab):], payload)
+	_, _ = assoc.conn.WriteToUDP(pkt, caddr)
+}
+
+func readSocks5Addr(r io.Reader, atyp byte) (string, error) {
+	switch atyp {
+	case 0x01:
+		var buf [6]byte
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return "", err
+		}
+		return net.JoinHostPort(net.IP(buf[:4]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(buf[4:6])))), nil
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(r, l[:]); err != nil {
+			return "", err
+		}
+		buf := make([]byte, int(l[0])+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return "", err
+		}
+		domain := string(buf[:l[0]])
+		port := binary.BigEndian.Uint16(buf[l[0]:])
+		return net.JoinHostPort(domain, strconv.Itoa(int(port))), nil
+	case 0x04:
+		var buf [18]byte
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return "", err
+		}
+		return net.JoinHostPort(net.IP(buf[:16]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(buf[16:18])))), nil
+	default:
+		return "", fmt.Errorf("unsupported socks5 atyp 0x%02x", atyp)
+	}
+}
+
+// --- Local HTTP/HTTPS CONNECT Proxy ---
+
+func (c *Client) acceptHTTPLoop() {
+	for {
+		conn, err := c.httpLn.Accept()
+		if err != nil {
+			if c.ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		go c.handleHTTP(conn)
+	}
+}
+
+func (c *Client) handleHTTP(conn net.Conn) {
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return
+	}
+
+	target := req.Host
+	if !strings.Contains(target, ":") {
+		if req.Method == http.MethodConnect {
+			target += ":443"
+		} else {
+			target += ":80"
+		}
+	}
+
+	c.MaybeScaleWhyTLSPool()
+	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
+	st, err := c.session.OpenTCP(dialCtx, target)
+	cancel()
+	if err != nil {
+		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+		return
+	}
+	defer st.Close()
+
+	if req.Method == http.MethodConnect {
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	} else {
+		req.Header.Del("Proxy-Connection")
+		if err := req.Write(st); err != nil {
+			return
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(st, br)
+		_ = st.CloseWrite()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(conn, st)
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
+}
+
+// --- In-Process Full-Cone UDP PacketConn (for sing-box / mihomo / core embedding) ---
+
+type udpRelayMsg struct {
+	addr string
+	data []byte
+}
+
+type virtualPacketConn struct {
+	id        uint32
+	client    *Client
+	rxCh      chan udpRelayMsg
+	done      chan struct{}
+	closeOnce sync.Once
+	readDL    atomic.Int64
+}
+
+var _ net.PacketConn = (*virtualPacketConn)(nil)
+
+func (v *virtualPacketConn) enqueue(addr string, data []byte) {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	select {
+	case v.rxCh <- udpRelayMsg{addr: addr, data: cp}:
+	default:
+	}
+}
+
+func (v *virtualPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	var timer *time.Timer
+	var dlCh <-chan time.Time
+	if dl := v.readDL.Load(); dl > 0 {
+		wait := time.Until(time.Unix(0, dl))
+		if wait <= 0 {
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		dlCh = timer.C
+	}
+	select {
+	case m := <-v.rxCh:
+		n := copy(p, m.data)
+		ua, err := net.ResolveUDPAddr("udp", m.addr)
+		if err != nil {
+			return n, &net.UDPAddr{}, nil
+		}
+		return n, ua, nil
+	case <-dlCh:
+		return 0, nil, os.ErrDeadlineExceeded
+	case <-v.done:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (v *virtualPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if err := v.client.session.SendUDP(v.client.ctx, v.id, addr.String(), p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (v *virtualPacketConn) closeInternal() {
+	v.closeOnce.Do(func() {
+		close(v.done)
+	})
+}
+
+func (v *virtualPacketConn) Close() error {
+	v.closeInternal()
+	v.client.udpMu.Lock()
+	delete(v.client.pktConns, v.id)
+	v.client.udpMu.Unlock()
+	return nil
+}
+
+func (v *virtualPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func (v *virtualPacketConn) SetDeadline(t time.Time) error {
+	return v.SetReadDeadline(t)
+}
+
+func (v *virtualPacketConn) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		v.readDL.Store(0)
+	} else {
+		v.readDL.Store(t.UnixNano())
+	}
+	return nil
+}
+
+func (v *virtualPacketConn) SetWriteDeadline(_ time.Time) error {
+	return nil
+}

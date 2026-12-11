@@ -1,0 +1,9 @@
+dist/
+*.exe
+*.out
+*.test
+.DS_Store
+server.cer
+server.key
+server.json
+client.json

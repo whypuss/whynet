@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Go Race Tests, Examples & Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go vet & race-enabled unit/E2E tests
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Run embeddable SDK example & loopback benchmark
+        run: |
+          go run ./examples/embed_dialer
+          go run ./cmd/whynet bench --mb 4
