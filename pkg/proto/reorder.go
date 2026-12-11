@@ -72,12 +72,9 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 		return ErrReorderOverflow
 	}
 
-	cp := make([]byte, len(data))
-	copy(cp, data)
-
 	if seq == rb.nextSeq {
-		if len(cp) > 0 {
-			rb.ready = append(rb.ready, cp)
+		if len(data) > 0 {
+			rb.ready = append(rb.ready, data)
 		}
 		rb.nextSeq++
 		rb.drainLocked()
@@ -85,6 +82,8 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 		return nil
 	}
 
+	cp := make([]byte, len(data))
+	copy(cp, data)
 	rb.OutOfOrder++
 	rb.pending[seq] = cp
 	return nil

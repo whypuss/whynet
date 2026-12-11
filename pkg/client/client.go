@@ -17,10 +17,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
 	"github.com/whypuss/whynet/pkg/proto"
 	"github.com/whypuss/whynet/pkg/transport"
 )
+
+var clientCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
 
 // DialTCPFunc optionally overrides how the client dials its outer TCP socket to the WhyNet server
 // (e.g. Android VpnService.protect(fd), iOS NEPacketTunnelProvider, sing-box detour, or mihomo proxy chain).
@@ -113,10 +120,10 @@ func (c *Client) SetListenUDP(fn ListenUDPFunc) {
 	c.listenUDPFn = fn
 }
 
-// DialTCP opens a multiplexed TCP stream (implementing net.Conn) to targetAddr over WhyNet.
+// DialTCP opens a proxied TCP stream (implementing net.Conn) over WhyUDP Native Multi-Stream or WhyTLS 1-to-1 Pool.
 func (c *Client) DialTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
 	c.MaybeScaleWhyTLSPool()
-	return c.session.OpenTCP(ctx, targetAddr)
+	return c.session.OpenTCPConn(ctx, targetAddr)
 }
 
 // ListenPacket creates an in-process full-cone UDP relay net.PacketConn over WhyNet
@@ -169,8 +176,8 @@ func (c *Client) MaybeScaleWhyTLSPool() {
 	}
 	active := c.session.ActiveStreamCount()
 	_, udpSt := c.session.LaneSnapshot()
-	needScale := (c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy) && active >= tlsCount*2
-	if !needScale && active >= tlsCount*4 {
+	needScale := (c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy) && active >= tlsCount
+	if !needScale && active >= tlsCount*2 {
 		needScale = true
 	}
 	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
@@ -368,7 +375,7 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
 
-	br := bufio.NewReaderSize(conn, 64*1024)
+	br := bufio.NewReaderSize(conn, 128*1024)
 	lane := transport.NewLane(transport.LaneTLS, &bufferedTLSConn{Conn: conn, br: br}, nil)
 	c.session.AttachLane(lane)
 	return nil
@@ -416,6 +423,7 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		_ = basePC.Close()
 		return err
 	}
+	transport.ApplyWhyUDPCongestion(qconn, c.cfg.UpMbps)
 
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
@@ -565,7 +573,7 @@ func (c *Client) handleSocks5(conn net.Conn) {
 	case 0x01: // CONNECT (TCP)
 		c.MaybeScaleWhyTLSPool()
 		dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-		st, err := c.session.OpenTCP(dialCtx, targetAddr)
+		st, err := c.session.OpenTCPConn(dialCtx, targetAddr)
 		cancel()
 		if err != nil {
 			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -752,7 +760,7 @@ func (c *Client) handleHTTP(conn net.Conn) {
 
 	c.MaybeScaleWhyTLSPool()
 	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-	st, err := c.session.OpenTCP(dialCtx, target)
+	st, err := c.session.OpenTCPConn(dialCtx, target)
 	cancel()
 	if err != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
