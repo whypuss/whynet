@@ -428,8 +428,8 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 				return lerr
 			}
 		}
-		_ = rawUDP.SetReadBuffer(7 * 1024 * 1024)
-		_ = rawUDP.SetWriteBuffer(7 * 1024 * 1024)
+		_ = rawUDP.SetReadBuffer(transport.SockBufBytes())
+		_ = rawUDP.SetWriteBuffer(transport.SockBufBytes())
 		basePC = rawUDP
 		raddr = udpAddr
 	}

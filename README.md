@@ -173,3 +173,29 @@ whynet://<token>@<host>:<tcp_port>?mode=hybrid&insecure=1&pinSHA256=<sha256_hex>
 ## License
 
 MIT License — see [LICENSE](LICENSE).
+
+## 效能與資源調優 (v1.1.3)
+
+v1.1.3 針對「小記憶體 NAT VPS / 路由器跑測速就死機」與「吞吐上不去」做了四項結構性修正：
+
+| 問題 | 原因 | 修正 |
+|---|---|---|
+| 測速時整機卡死 / OOM | 每條流重排緩衝上限 2048 個 16KB 區塊 ≈ **32MB/流**，亂序時瞬間吃爆記憶體 | 改為**位元組上限**（預設 1MB/流，<1GB RAM 主機自動降到 256KB/流） |
+| 記憶體尖峰 | QUIC 連線接收窗 16MB→64MB、`MaxIncomingStreams` 4096 | 自動偵測 RAM：低記憶體主機降為 2MB/8MB、1024 條流 |
+| 微突發打爆 conntrack | Pacer 突發視窗 = 頻寬 × 10%，1000Mbps 時一次可灌 **12.5MB** | 突發上限 1MB（低記憶體 256KB），並修正大幀永遠排不到 token 的活鎖 |
+| UDP 轉發 CPU 偏高 | 每個 UDP 封包都呼叫 `net.ResolveUDPAddr`（域名會逐包 DNS） | 每會話目的地位址快取，解析一次 |
+| 吞吐損耗 | 每個 16KB 幀都做 `SetWriteDeadline` + 清除，等於每幀兩次 syscall | 只刷新不清除，每幀省一次 syscall |
+| 上傳洪水 | 客戶端預設 Brutal 忽略丟包、按設定速率硬灌 | 預設改 BBRv2；Brutal 需 `WHYNET_CC=brutal` 明確開啟且上限 300Mbps |
+
+可用的環境變數：
+
+```bash
+WHYNET_LOW_MEM=1          # 強制低記憶體設定檔
+WHYNET_SOCKBUF_KB=1024    # 每個 UDP socket 核心緩衝（預設 4096 / 低記憶體 1024）
+WHYNET_QUIC_STREAM_MB=1   # 初始串流接收窗
+WHYNET_QUIC_CONN_MB=2     # 初始連線接收窗
+WHYNET_REORDER_KB=256     # 每流亂序重排預算
+WHYNET_CC=brutal          # 改用 Brutal（僅建議在已知無丟包線路）
+```
+
+> 在 512MB 的 NAT VPS 上建議設定 `WHYNET_LOW_MEM=1 WHYNET_SOCKBUF_KB=512`。

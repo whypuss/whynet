@@ -9,22 +9,49 @@ import (
 )
 
 const (
-	// MaxReorderWindow limits how many out-of-order chunks can be buffered per stream.
-	MaxReorderWindow = 2048
+	// MaxReorderWindow is the default hard cap on buffered out-of-order chunks.
+	// The effective value is also bounded by MaxReorderBytes so a single stream
+	// can never hold tens of megabytes of reassembly state.
+	MaxReorderWindow = 256
 )
 
-var ErrReorderOverflow = errors.New("reorder buffer window exceeded")
+var (
+	ErrReorderOverflow = errors.New("reorder buffer window exceeded")
+
+	// MaxReorderBytes is the per-stream byte budget for out-of-order chunks.
+	// It defaults to 1MiB and is lowered automatically on memory-constrained
+	// routers / NAT VPS instances (see SetReorderBudget).
+	MaxReorderBytes = 1 << 20
+
+	// MaxReorderChunks is the per-stream chunk-count budget.
+	MaxReorderChunks = MaxReorderWindow
+)
+
+// SetReorderBudget tunes the out-of-order reassembly limits. Call once at
+// startup with values derived from the host's available memory.
+func SetReorderBudget(maxBytes, maxChunks int) {
+	if maxBytes > 0 {
+		MaxReorderBytes = maxBytes
+	}
+	if maxChunks > 0 {
+		MaxReorderChunks = maxChunks
+	}
+}
 
 // ReorderBuffer reassembles ordered stream chunks arriving out-of-order across
 // multiple transport lanes (TLS + UDP) and deduplicates identical sequence numbers
 // produced by redundant/racing transmission modes.
+//
+// Push takes ownership of the supplied slice: callers must not reuse it. This
+// removes a full payload copy on the out-of-order path.
 type ReorderBuffer struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	nextSeq uint32
-	pending map[uint32][]byte
-	ready   [][]byte
-	cur     []byte
+	mu       sync.Mutex
+	cond     *sync.Cond
+	nextSeq  uint32
+	pending  map[uint32][]byte
+	pendingN int
+	ready    [][]byte
+	cur      []byte
 
 	finSet   bool
 	finSeq   uint32
@@ -50,6 +77,7 @@ func NewReorderBuffer() *ReorderBuffer {
 
 // Push inserts a DATA chunk with sequence number seq (>= 1).
 // Duplicate or already-delivered sequences are silently ignored.
+// The buffer takes ownership of data.
 func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
@@ -68,7 +96,10 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 		rb.Duplicates++
 		return nil
 	}
-	if seq-rb.nextSeq >= MaxReorderWindow {
+	if seq-rb.nextSeq >= uint32(MaxReorderChunks) || rb.pendingN >= MaxReorderChunks {
+		return ErrReorderOverflow
+	}
+	if rb.pendingN > 0 && rb.pendingBytesLocked()+len(data) > MaxReorderBytes {
 		return ErrReorderOverflow
 	}
 
@@ -82,11 +113,18 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 		return nil
 	}
 
-	cp := make([]byte, len(data))
-	copy(cp, data)
 	rb.OutOfOrder++
-	rb.pending[seq] = cp
+	rb.pending[seq] = data
+	rb.pendingN++
 	return nil
+}
+
+func (rb *ReorderBuffer) pendingBytesLocked() int {
+	total := 0
+	for _, chunk := range rb.pending {
+		total += len(chunk)
+	}
+	return total
 }
 
 // PushFin marks the final sequence number for EOF.
@@ -119,6 +157,8 @@ func (rb *ReorderBuffer) CloseWithError(err error) {
 		err = io.EOF
 	}
 	rb.err = err
+	rb.pending = map[uint32][]byte{}
+	rb.pendingN = 0
 	rb.cond.Broadcast()
 }
 
@@ -129,6 +169,7 @@ func (rb *ReorderBuffer) drainLocked() {
 			break
 		}
 		delete(rb.pending, rb.nextSeq)
+		rb.pendingN--
 		if len(chunk) > 0 {
 			rb.ready = append(rb.ready, chunk)
 		}
@@ -141,6 +182,17 @@ func (rb *ReorderBuffer) Stats() (duplicates, outOfOrder uint64) {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	return rb.Duplicates, rb.OutOfOrder
+}
+
+// Buffered reports how many bytes are currently queued for the reader.
+func (rb *ReorderBuffer) Buffered() int {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	n := len(rb.cur)
+	for _, chunk := range rb.ready {
+		n += len(chunk)
+	}
+	return n
 }
 
 // SetReadDeadline sets the deadline for future and currently-blocked Read calls.

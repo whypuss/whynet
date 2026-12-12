@@ -215,9 +215,6 @@ func (l *Lane) WriteFrame(f *proto.Frame) error {
 	} else {
 		err = proto.WriteFrame(l.rwc, f)
 	}
-	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		_ = wd.SetWriteDeadline(time.Time{})
-	}
 	l.writeMu.Unlock()
 
 	if err != nil {
@@ -413,17 +410,19 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 // - Large receive windows (8-64 MiB) maximize international high-BDP throughput
 // - KeepAlivePeriod disabled so jittered application probes avoid periodic QUIC PING signatures
 func DefaultQUICConfig() *quic.Config {
+	streamWin := QUICStreamWindow()
+	connWin := QUICConnWindow()
 	return &quic.Config{
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
 		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
-		MaxIncomingStreams:             4096,
-		InitialStreamReceiveWindow:     8 * 1024 * 1024,  // 8 MiB
-		MaxStreamReceiveWindow:         32 * 1024 * 1024, // 32 MiB
-		InitialConnectionReceiveWindow: 16 * 1024 * 1024, // 16 MiB
-		MaxConnectionReceiveWindow:     64 * 1024 * 1024, // 64 MiB
+		MaxIncomingStreams:             1024,
+		InitialStreamReceiveWindow:     uint64(streamWin),
+		MaxStreamReceiveWindow:         uint64(streamWin * 4),
+		InitialConnectionReceiveWindow: uint64(connWin),
+		MaxConnectionReceiveWindow:     uint64(connWin * 4),
 		EnableDatagrams:                true,
 	}
 }

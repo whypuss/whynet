@@ -73,6 +73,36 @@ type serverSession struct {
 	udpMu     sync.Mutex
 	udpConns  map[uint32]*net.UDPConn
 	lastEmpty time.Time
+
+	// addrCache avoids a per-datagram net.ResolveUDPAddr call (which can trigger
+	// a DNS lookup for every single relayed packet) on the UDP hot path.
+	addrMu    sync.RWMutex
+	addrCache map[string]*net.UDPAddr
+}
+
+// resolveUDPAddr returns a cached *net.UDPAddr for targetAddr, resolving at most
+// once per unique destination. Fast-paths literal ip:port without any allocation
+// beyond the map lookup.
+func (ss *serverSession) resolveUDPAddr(targetAddr string) *net.UDPAddr {
+	ss.addrMu.RLock()
+	if addr, ok := ss.addrCache[targetAddr]; ok {
+		ss.addrMu.RUnlock()
+		return addr
+	}
+	ss.addrMu.RUnlock()
+
+	addr, err := net.ResolveUDPAddr("udp", targetAddr)
+	if err != nil {
+		return nil
+	}
+
+	ss.addrMu.Lock()
+	if ss.addrCache == nil || len(ss.addrCache) > 4096 {
+		ss.addrCache = make(map[string]*net.UDPAddr, 64)
+	}
+	ss.addrCache[targetAddr] = addr
+	ss.addrMu.Unlock()
+	return addr
 }
 
 func (ss *serverSession) closeAllUDP() {
@@ -227,8 +257,8 @@ func (s *Server) Start() error {
 		}
 		if err == nil {
 			if uc, ok := rawPC.(*net.UDPConn); ok {
-				_ = uc.SetReadBuffer(7 * 1024 * 1024)
-				_ = uc.SetWriteBuffer(7 * 1024 * 1024)
+				_ = uc.SetReadBuffer(transport.SockBufBytes())
+				_ = uc.SetWriteBuffer(transport.SockBufBytes())
 			}
 			stealthPC := proto.NewStealthPacketConn(rawPC, s.cfg.Token, true)
 			qln, qerr := quic.Listen(stealthPC, qTLS, transport.DefaultQUICConfig())
@@ -327,7 +357,8 @@ func (s *Server) getOrCreateSession(id [proto.SessionIDSize]byte, mode proto.Mod
 	}
 
 	ss := &serverSession{
-		udpConns: make(map[uint32]*net.UDPConn),
+		udpConns:  make(map[uint32]*net.UDPConn),
+		addrCache: make(map[string]*net.UDPAddr, 64),
 	}
 	ss.sess = transport.NewSession(
 		s.ctx,
@@ -794,14 +825,15 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 }
 
 func (s *Server) handleUDPData(ss *serverSession, assocID uint32, targetAddr string, payload []byte) {
-	dst, err := net.ResolveUDPAddr("udp", targetAddr)
-	if err != nil {
+	dst := ss.resolveUDPAddr(targetAddr)
+	if dst == nil {
 		return
 	}
 
 	ss.udpMu.Lock()
 	uconn, exists := ss.udpConns[assocID]
 	if !exists {
+		var err error
 		uconn, err = net.ListenUDP("udp", nil)
 		if err != nil {
 			ss.udpMu.Unlock()

@@ -26,7 +26,7 @@ import (
 	"github.com/whypuss/whynet/pkg/transport"
 )
 
-const Version = "v1.1.0"
+const Version = "v1.1.3"
 
 // Re-export acceleration modes for convenient single-package imports.
 type Mode = proto.Mode
