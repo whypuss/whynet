@@ -74,29 +74,33 @@ func LowMemory() bool {
 	return lowMemory
 }
 
-// SockBufBytes is the per-socket kernel UDP buffer size.
+// SockBufBytes is the per-socket kernel UDP buffer size (only 1 socket per server/client).
+// 7 MiB on normal hosts absorbs cross-border BDP download bursts without kernel drops;
+// 2 MiB on <1GB NAT VPS/OpenWrt prevents ENOBUFS jitter while using only 4 MiB total RAM.
 func SockBufBytes() int {
-	def := 4 << 20
+	def := 7 << 20
 	if LowMemory() {
-		def = 1 << 20
+		def = 2 << 20
 	}
 	return envInt("WHYNET_SOCKBUF_KB", def>>10) << 10
 }
 
 // QUICStreamWindow is the initial per-stream QUIC receive window.
+// 8 MiB (max 32 MiB) on normal hosts covers >400 Mbps @ 160ms RTT from packet #1;
+// 2 MiB (max 8 MiB) on <1GB NAT VPS avoids OOM while still sustaining ~100-400 Mbps.
 func QUICStreamWindow() int {
-	def := 4 << 20
+	def := 8 << 20
 	if LowMemory() {
-		def = 1 << 20
+		def = 2 << 20
 	}
 	return envInt("WHYNET_QUIC_STREAM_MB", def>>20) << 20
 }
 
 // QUICConnWindow is the initial per-connection QUIC receive window.
 func QUICConnWindow() int {
-	def := 8 << 20
+	def := 16 << 20
 	if LowMemory() {
-		def = 2 << 20
+		def = 4 << 20
 	}
 	return envInt("WHYNET_QUIC_CONN_MB", def>>20) << 20
 }
