@@ -173,3 +173,62 @@ func TestEmbeddableServerCustomStreamHandler(t *testing.T) {
 		t.Fatalf("unexpected custom inbound handler output: got=%q err=%v", string(got), err)
 	}
 }
+
+func TestEmbeddableDialerModeBondAndVisionTLS(t *testing.T) {
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer httpLn.Close()
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("WHYNET_V34_OK"))
+		}),
+	}
+	go func() { _ = httpSrv.Serve(httpLn) }()
+
+	srv, err := whynet.NewServer(&proto.ServerConfig{
+		Listen: "127.0.0.1:0",
+		Token:  "sdk-v34-bond-vision-token",
+		Mode:   whynet.ModeHybrid,
+	}, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	for _, mode := range []whynet.Mode{whynet.ModeTLS, whynet.ModeBond} {
+		t.Run(string(mode), func(t *testing.T) {
+			d, err := whynet.NewDialer(whynet.DialerOptions{
+				Server:    srv.Addr(),
+				Token:     "sdk-v34-bond-vision-token",
+				Mode:      mode,
+				Insecure:  true,
+				PinSHA256: srv.PinSHA256(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+
+			hc := &http.Client{
+				Transport: &http.Transport{DialContext: d.DialContext},
+				Timeout:   6 * time.Second,
+			}
+			for i := 0; i < 4; i++ {
+				resp, err := hc.Get("http://" + httpLn.Addr().String() + "/")
+				if err != nil {
+					t.Fatalf("mode=%s request #%d failed: %v", mode, i, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if string(body) != "WHYNET_V34_OK" {
+					t.Fatalf("mode=%s unexpected body %q", mode, string(body))
+				}
+			}
+		})
+	}
+}

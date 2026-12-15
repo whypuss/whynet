@@ -1,29 +1,56 @@
-# WhyNet (`WhyTLS` + `WhyUDP`)
+# WhyNet (`WhyTLS-Vision` + `WhyUDP / WhyBBRv3`)
 
-**WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，把 **WhyTLS（零 SNI、幽靈前門零證書洩漏、1–4 條並行 TLS 1.3 連線池、每會話動態隨機填充曲線）** 與 **WhyUDP（1-RTT 掩碼偽裝 + 100% 靜默防探測 QUIC）** 綁定在同一個會話之下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**。
+> **Protocol Core**: `v3.4.0` · **Go SDK Module**: `v1.3.3`（遵循 Go Module SemVer 規範，`github.com/whypuss/whynet` 維持 `v1.x` 無破壞性導入路徑）
 
-**WhyNet** is a next-generation dual-plane censorship-resistant proxy protocol and embeddable Go SDK combining **WhyTLS (Zero-SNI Ghost-TCP with 1–4 parallel TLS 1.3 connection pooling & per-session dynamic padding curves)** and **WhyUDP (QUIC-1RTT header masking + zero-response silent-drop anti-probing)** with instant bidirectional **TCP ↔ UDP failover**.
+**WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，把 **WhyTLS-Vision（零 SNI、幽靈前門零證書洩漏、前 6 塊動態填充後切換零幀頭 Raw Direct Splice）** 與 **WhyUDP（單次 BLAKE2b-256 掩碼偽裝、100% 靜默防探測、原生 QUIC 多流 + RFC 9221 Datagram、自研 WhyBBRv3 擁塞控制）** 綁定在統一架構下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**與可選雙平面聚合（`mode=bond`）。
+
+**WhyNet** is a dual-plane censorship-resistant proxy protocol and embeddable Go SDK combining **WhyTLS-Vision (Zero-SNI Ghost-TCP with 0-RTT pre-warmed pooling & 6-chunk shaping → zero-framing raw TLS splice)** and **WhyUDP (single-pass BLAKE2b-256 QUIC-1RTT header masking, 100% silent-drop anti-probing, native QUIC multi-stream + RFC 9221 Datagrams, and custom WhyBBRv3 congestion control)** with instant bidirectional **TCP ↔ UDP failover**.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/whypuss/whynet.svg)](https://pkg.go.dev/github.com/whypuss/whynet)
 [![CI](https://github.com/whypuss/whynet/actions/workflows/ci.yml/badge.svg)](https://github.com/whypuss/whynet/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/whypuss/whynet?label=SDK)](https://github.com/whypuss/whynet/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ---
 
-## 核心特性 / Key Features
+## 核心特性 / Key Features (v3.4.0)
 
 - **零域名、零第三方 SNI 依賴（Zero-Domain & Zero-SNI）**：像 AnyTLS / Hysteria2 一樣裸 IP 一鍵出節點（無需購買域名、不依賴 REALITY 借用第三方網站、無 SNI 黑名單與機房 ASN 撞車風險，完美適配普通 VPS 與 LXC/NAT 小雞）。
-- **雙向 TCP ↔ UDP 零等待互備（Instant Bidirectional Failover）**：
-  - TCP 端口被封 / 丟包 → **0ms 自動走 WhyUDP (QUIC)**；
-  - UDP 端口被封 / 晚高峰 ISP QoS 限速 → **0ms 自動切回並行 WhyTLS (TCP) 連線池**；
+- **WhyBBRv3 專屬擁塞控制（v3.4.0 預設）**：基於 Google QUICHE 帶寬採樣器針對跨國 5G / 淺佇列線路深度改造：
+  - **16-RTT 平滑巡航週期**：`{1.15, 0.90, 1.0×14}` 取代舊版 BBRv1 8-RTT `{1.25, 0.75}` 鋸齒震盪；
+  - **淺佇列防溢流封頂**：`cwndGain = 1.35` + `maxAckHeightBdpCap = 0.15`（硬上限 `1.50×BDP`），大幅減少 5G 淺緩衝丟包與延遲尖峰；
+  - **無斷崖 `ProbeRTT`**：週期拉長至 15 秒、持續 150ms、保留 `max(0.5×BDP, 4 MSS)` 視窗，徹底消除每 10 秒掉成 0 Mbps 的谷底；
+  - **無線微丟包免疫**：忽略孤立 `≤ 2 MSS` 隨機無線丟包，僅對 `≥ 3 MSS` 佇列溢流突發做減速；
+  - **1320B 安全 MSS**：`1320B QUIC + 19B Stealth Header = 1339B`（嚴格低於 1350B 4G/5G/PPPoE 安全 MTU，不分片、不黑洞）。
+- **WhyTLS-Vision 0-RTT 零幀頭直通（v3.2+）**：
+  - 預熱閒置的 Ghost-Gate Chrome uTLS 1.3 連線池，首包 0-RTT 合併 `TypeVisionOpenTCP` (`0x12`) 與第一段有效載荷；
+  - 前 6 次寫入使用動態隨機長度填充打散內層 HTTPS 握手長度指紋（防 TLS-in-TLS DPI）；
+  - 第 6 塊結束自動送出 4-byte `[0x00, 0x00, 0xFF, 0xFF]` 標記，立即切換為 **100% 無幀頭 Raw Direct Splice**（零 15B 幀頭、零重排緩衝、直跑 Linux TCP BBR 滿速）。
+- **WhyUDP 原生多流 + 單次 BLAKE2b-256 掩碼（v3.0+）**：
+  - 每條代理 TCP 連線獨佔獨立原生 QUIC Stream（0-RTT `NativeOpenTCP` + 合併式 `NativeOpenAckWithData`），徹底消除跨流隊頭阻塞；UDP 代理流量優先走 **RFC 9221 QUIC Datagrams**；
+  - `StealthPacketConn` 單次 **BLAKE2b-256** 計算同時導出長度掩碼 + 22B 頭部掩碼 + 8B MAC；Initial/Handshake 全包掩碼 + 隨機尾填充隱藏 SNI/ALPN/證書，1-RTT 數據包僅遮蔽前 22B 頭部（零雙重加密損耗），未授權 UDP 探測包 **100% 靜默丟棄**。
+- **抗主動探測與重放攻擊（Ghost Gate + Anti-Replay）**：
+  - WhyTLS 在 TLS 1.3 `ClientHello.legacy_session_id` 嵌入 32 位元組不可區分隨機 HMAC + 10 分鐘 Nonce 防重放快取 + LXC 記憶體內虛擬 UTC 時鐘校準；未授權探測與重放包**絕不回傳 `ServerHello` 與自簽證書**（0 bytes 幽靈黑洞）。
+- **雙向 TCP ↔ UDP 零等待互備 & 雙平面聚合**：
+  - `hybrid`（預設）：單主通道 WhyUDP + 靜默 WhyTLS-Vision 熱備；UDP 被封或嚴重 QoS 熔斷時 0ms 秒切 WhyTLS-Vision；
+  - `bond`（可選）：針對 TCP/UDP 獨立限速線路，同時聚合 WhyUDP + WhyTLS-Vision 並發分流；
   - 支援 **同端口（TCP+UDP 共用同一端口）** 或 **獨立端口（`?udpPort=` 分開端口）**。
-- **抗主動探測與重放攻擊（Anti-Probing & Anti-Replay）**：
-  - **WhyTLS 幽靈前門（Ghost Gate）**：在 TLS 1.3 `ClientHello.legacy_session_id` 嵌入 32 位元組不可區分隨機 HMAC + 10 分鐘 Nonce 防重放快取 + LXC 記憶體內虛擬 UTC 時鐘校準；未授權探測與重放包**絕不回傳 `ServerHello` 與自簽證書**（0 bytes 幽靈黑洞）。
-  - **WhyUDP 靜默防探測**：QUIC Initial/Handshake 全包掩碼 + 隨機尾填充（隱藏 SNI/ALPN/證書），1-RTT 數據包僅掩碼前 30 位元組頭部（零二次加密損耗）；未授權 UDP 探測包 **100% 靜默丟棄**。
-- **抗 TLS-in-TLS 且不掉速（Dynamic Padding + Gigabit Bulk Path）**：
-  - 每次會話由 `HMAC(Token, SessionID)` 派生獨一無二的隨機填充曲線與首包不等長切片（僅作用於每條新流前 6–10 個握手包）；後續大流量幀 **0 Padding 全速直通**（Loopback 雙工實測 `hybrid` **2450+ Mbps**、`whytls` **1670+ Mbps**）。
-- **極簡嵌入第三方內核與客戶端（Drop-in Core & Mobile SDK）**：
-  - 頂層 `github.com/whypuss/whynet` 提供標準 `net.Conn` (`DialContext`)、`net.PacketConn` (`ListenPacket`)、自訂底層 Socket Hook（支援 Android `VpnService.protect` / iOS `NetworkExtension` / `sing-box` detour / `mihomo` 代理鏈）以及行動網路切換重置 `Reset()`。
+- **小記憶體 NAT / OpenWrt 友好（v3.3+ 自適應記憶體保護）**：
+  - 自動偵測主機 RAM：`<640 MiB` 啟用低記憶體配置；`<2 GiB` VPS 自動限制 QUIC 接收窗上限（16/24 MiB）與 Go `GOMEMLIMIT`，避免長時間測速 OOM 或 GC 抖動。
+
+---
+
+## 模擬跨國 5G 基準測試 / WhyBBRv3 Benchmark
+
+確定性 5G 跨國鏈路模擬（`320 Mbps / 140ms RTT / 1.2 MB 淺佇列 / 1.5% 隨機丟包`）：
+
+| 指標 | 舊版 BBRv1 (`1280B`) | WhyNet v3.4.0 WhyBBRv3 (`1320B`) | 改善幅度 |
+|---|---:|---:|---:|
+| 平均下載吞吐 | 281.3 Mbps | **299.4 Mbps** | **+18.1 Mbps** |
+| 最低谷底速度 | 98.0 Mbps | **234.6 Mbps** | **+136.6 Mbps** |
+| 速度波動係數 (CV) | 23.6% | **7.4%** | **波動縮小 3.2 倍** |
+| 佇列溢流丟包數 | 2,713 | **1,647** | **-40%** |
+| 最大延遲 (MaxRTT) | 189 ms | **162 ms** | **-27 ms** |
 
 ---
 
@@ -31,10 +58,10 @@
 
 ```mermaid
 flowchart LR
-    App["Core / App\n(sing-box, mihomo, Mobile VPN)"] --> Dialer["whynet.Dialer\n(ReorderBuffer + QoS Scheduler)"]
-    Dialer -->|"WhyTLS Pool (1..4 TCP)\nChrome uTLS + Zero-SNI\n32B SessionID Ghost HMAC"| Gate["WhyTLS Ghost Gate\n(0-Cert-Leak + Anti-Replay)"]
-    Dialer -->|"WhyUDP (QUIC)\n19B 1-RTT Mask + 8B MAC"| UDPGate["StealthPacketConn\n(100% Silent Drop Probers)"]
-    Gate --> Sess["Server Unified Session"]
+    App["Core / App\n(sing-box, mihomo, NekoBox)"] --> Dialer["whynet.Dialer\n(Hybrid / Bond / Failover Scheduler)"]
+    Dialer -->|"WhyTLS-Vision (0-RTT Pool)\nChrome uTLS + Zero-SNI + Ghost HMAC\n6 Shaped Chunks -> Raw Direct Splice"| Gate["WhyTLS Ghost Gate\n(0-Cert-Leak + Anti-Replay)"]
+    Dialer -->|"WhyUDP (Native QUIC Multi-Stream)\nWhyBBRv3 + 1320B MSS\nSingle-Pass BLAKE2b-256 (19B Hdr)"| UDPGate["StealthPacketConn\n(100% Silent Drop Probers)"]
+    Gate --> Sess["WhyNet Server v3.4\n(Vision Splice + QUIC Native + Datagram)"]
     UDPGate --> Sess
     Sess --> Target["Target TCP / Full-Cone UDP\n(or Core Inbound Router)"]
 ```
@@ -73,13 +100,13 @@ func main() {
 	// 可選：掛載底層 Socket 保護（如 Android VpnService.protect(fd) 或前置代理鏈）
 	// d.SetSocketHooks(customDialTCP, customListenUDP)
 
-	// 1. 代理任意 TCP 連線（自動走 WhyUDP <-> WhyTLS 並行池互備）
+	// 1. 代理任意 TCP 連線（WhyUDP WhyBBRv3 原生多流 <-> WhyTLS-Vision 0-RTT 直通）
 	hc := &http.Client{
 		Transport: &http.Transport{DialContext: d.DialContext},
 	}
 	_, _ = hc.Get("https://www.cloudflare.com/cdn-cgi/trace")
 
-	// 2. 代理 Full-Cone UDP（直接對接 sing-box ListenPacket / mihomo PacketConn）
+	// 2. 代理 Full-Cone UDP（RFC 9221 QUIC Datagram，直接對接 sing-box / mihomo）
 	pc, _ := d.ListenPacket(context.Background())
 	defer pc.Close()
 	_, _ = pc.WriteTo([]byte("ping"), &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53})
@@ -99,7 +126,7 @@ srv, _ := whynet.NewServer(&proto.ServerConfig{
 	Mode:      whynet.ModeHybrid,
 }, nil)
 
-// 將解密後的入站串流交給 sing-box / mihomo 自身路由規則引擎處理：
+// 將解密後的入站串流（含 WhyUDP 原生流與 WhyTLS-Vision 直通流）交給內核路由引擎：
 srv.SetTCPStreamHandler(func(ctx context.Context, stream net.Conn, targetAddr string) {
 	myCoreRouter.RouteTCP(ctx, stream, targetAddr)
 })
@@ -108,7 +135,7 @@ _ = srv.Start()
 
 完整 **`sing-box`** / **`mihomo` (Clash.Meta)** 適配器範本與協議規範請參閱：
 - **[內核與客戶端接入指南 (`docs/INTEGRATION.md`)](docs/INTEGRATION.md)**
-- **[WhyNet v2.1 線格式協議規範 (`docs/PROTOCOL_SPEC.md`)](docs/PROTOCOL_SPEC.md)**
+- **[WhyNet v3.4 線格式協議規範 (`docs/PROTOCOL_SPEC.md`)](docs/PROTOCOL_SPEC.md)**
 
 ---
 
@@ -141,61 +168,53 @@ whynet client \
   --socks 127.0.0.1:1080 \
   --http 127.0.0.1:1081
 
-# 4. 運行本機四模式雙工吞吐壓測
+# 4. 運行本機多模式雙工吞吐壓測
 whynet bench --mb 8
 ```
 
 ---
 
-## 3. 標準分享連結與配置格式 / URI, JSON & YAML Specs
+## 3. 標準分享連結與模式參數 / Share URI & Modes
 
-### Share URI (`whynet://`)
 ```text
 whynet://<token>@<host>:<tcp_port>?mode=hybrid&insecure=1&pinSHA256=<sha256_hex>[&udpPort=<udp_port>][&sni=<optional_sni>][&up=<mbps>][&down=<mbps>]#<remark>
 ```
 
 | 參數 | 說明 |
 |---|---|
-| `mode` | `hybrid`（預設，智慧主備 + QoS 避讓 + 秒切互備）、`race`（雙通道冗餘競速）、`udp`（UDP 優先）、`tls`（純 WhyTLS 多連線池） |
+| `mode` | `hybrid`（預設：單主 WhyUDP + 0ms WhyTLS-Vision 互備，低關聯高穩定）<br>`bond`（雙平面聚合：同時分流 WhyUDP + WhyTLS-Vision，適合 TCP/UDP 獨立限速線路）<br>`udp`（純 WhyUDP 優先 + 斷線回退 WhyTLS-Vision）<br>`tls`（純 WhyTLS-Vision 0-RTT 直通）<br>`race`（雙通道冗餘競速，極致抗丟包） |
 | `pinSHA256` | 伺服器證書 SHA-256 指紋（零域名下防中間人攻擊） |
 | `insecure` | `1`（允許自簽證書並配合 `pinSHA256` 校驗） |
 | `udpPort` | 選填；當 TCP 與 UDP 使用不同端口時指定外部 UDP 端口（預設與 TCP 同端口） |
 | `sni` | 選填；預設留空即啟用 **WhyTLS 零 SNI 模式** |
+| `up` / `down` | 選填；頻寬提示（Mbps，0 = 由 WhyBBRv3 自動探測） |
+
+---
+
+## 4. 進階環境變數調優 / Tuning Environment Variables
+
+WhyNet 會根據系統總記憶體自動選擇標準（`≥2 GiB`）、輕量 VPS（`640 MiB–2 GiB`）或低記憶體 NAT/路由器（`<640 MiB`）設定檔，亦可透過環境變數微調：
+
+```bash
+WHYNET_CC=bbr3            # 擁塞控制：bbr3 (預設 WhyBBRv3) | bbr2 (舊版) | cubic | brutal
+WHYNET_LOW_MEM=1          # 強制低記憶體設定檔（512MB NAT VPS / OpenWrt 推薦）
+WHYNET_SOCKBUF_KB=2048    # 單個 UDP socket 核心收發緩衝（預設 7168 / 低記憶體 2048）
+WHYNET_QUIC_STREAM_MB=2   # 初始 QUIC 單流接收窗（預設 8MB / 低記憶體 2MB）
+WHYNET_QUIC_CONN_MB=4     # 初始 QUIC 連線接收窗（預設 16MB / 低記憶體 4MB）
+WHYNET_REORDER_KB=256     # Legacy mux 單流亂序重排預算（預設 1024 / 低記憶體 256）
+WHYNET_OOB=1              # 實驗性啟用 Linux UDP GSO/OOB 批次發包（預設關閉以確保跨系統相容）
+```
+
+> 在 1GB AWS/VPS 跑高速下載時，如遇到 `tc -s qdisc` 顯示 `fq` 佇列 `flows_plimit` 丟包，可執行 `tc qdisc replace dev <nic> root fq flow_limit 1000` 進一步提升單連線發包平滑度。
 
 ---
 
 ## 生態項目 / Ecosystem
 
 - **核心協議與 Go SDK**：[whypuss/whynet](https://github.com/whypuss/whynet)（本倉庫）
-- **Linux 一鍵安裝管理腳本（支援 Ubuntu/Debian/Alpine/NAT 機）**：[whypuss/why666](https://github.com/whypuss/why666)
-- **Android 客戶端（基於 NekoBoxForAndroid 內建 WhyNet 核心）**：[whypuss/NekoBoxForAndroid-WhyNet](https://github.com/whypuss/NekoBoxForAndroid-WhyNet)
+- **Linux 一鍵安裝管理腳本（支援 Ubuntu / Debian / Alpine / NAT 機）**：[whypuss/why666](https://github.com/whypuss/why666)
+- **全平台客戶端（Android APK / macOS / Windows / OpenWrt）**：[whypuss/nekobox](https://github.com/whypuss/nekobox)
 
 ## License
 
 MIT License — see [LICENSE](LICENSE).
-
-## 效能與資源調優 (v1.1.3)
-
-v1.1.3 針對「小記憶體 NAT VPS / 路由器跑測速就死機」與「吞吐上不去」做了四項結構性修正：
-
-| 問題 | 原因 | 修正 |
-|---|---|---|
-| 測速時整機卡死 / OOM | 每條流重排緩衝上限 2048 個 16KB 區塊 ≈ **32MB/流**，亂序時瞬間吃爆記憶體 | 改為**位元組上限**（預設 1MB/流，<1GB RAM 主機自動降到 256KB/流） |
-| 記憶體尖峰 | QUIC 連線接收窗 16MB→64MB、`MaxIncomingStreams` 4096 | 自動偵測 RAM：低記憶體主機降為 2MB/8MB、1024 條流 |
-| 微突發打爆 conntrack | Pacer 突發視窗 = 頻寬 × 10%，1000Mbps 時一次可灌 **12.5MB** | 突發上限 1MB（低記憶體 256KB），並修正大幀永遠排不到 token 的活鎖 |
-| UDP 轉發 CPU 偏高 | 每個 UDP 封包都呼叫 `net.ResolveUDPAddr`（域名會逐包 DNS） | 每會話目的地位址快取，解析一次 |
-| 吞吐損耗 | 每個 16KB 幀都做 `SetWriteDeadline` + 清除，等於每幀兩次 syscall | 只刷新不清除，每幀省一次 syscall |
-| 上傳洪水 | 客戶端預設 Brutal 忽略丟包、按設定速率硬灌 | 預設改 BBRv2；Brutal 需 `WHYNET_CC=brutal` 明確開啟且上限 300Mbps |
-
-可用的環境變數：
-
-```bash
-WHYNET_LOW_MEM=1          # 強制低記憶體設定檔
-WHYNET_SOCKBUF_KB=1024    # 每個 UDP socket 核心緩衝（預設 4096 / 低記憶體 1024）
-WHYNET_QUIC_STREAM_MB=1   # 初始串流接收窗
-WHYNET_QUIC_CONN_MB=2     # 初始連線接收窗
-WHYNET_REORDER_KB=256     # 每流亂序重排預算
-WHYNET_CC=brutal          # 改用 Brutal（僅建議在已知無丟包線路）
-```
-
-> 在 512MB 的 NAT VPS 上建議設定 `WHYNET_LOW_MEM=1 WHYNET_SOCKBUF_KB=512`。

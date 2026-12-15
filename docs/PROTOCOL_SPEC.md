@@ -1,27 +1,27 @@
-# WhyNet v2.1 Wire Protocol Specification (`WhyTLS` + `WhyUDP`)
+# WhyNet v3.4 Wire Protocol Specification (`WhyTLS-Vision` + `WhyUDP / WhyBBRv3`)
 
-This document specifies the complete wire format of **WhyNet v2.1**, enabling clean-room implementations in Go, Rust, C/C++, Swift, or Kotlin.
+This document specifies the complete wire format of **WhyNet v3.4**, enabling clean-room implementations in Go, Rust, C/C++, Swift, or Kotlin.
 
 ---
 
 ## 1. Architectural Overview
 
-WhyNet binds two independent encrypted transport planes under a single 16-byte **`SessionID`**:
+WhyNet combines two independent encrypted transport planes sharing the same pre-shared `token` and certificate pin (`pinSHA256`), runnable on either a **single shared port** (TCP `:P` + UDP `:P`) or **separate ports** (TCP `:P1` + UDP `:P2`):
 
-1. **WhyTLS Plane (TCP)**:
+1. **WhyTLS-Vision Plane (TCP — v3.2+)**:
    - **Zero-SNI by default**: No domain name and no third-party SNI borrowing (eliminates SNI blacklists and ASN-mismatch fingerprints).
    - **Ghost Gate Pre-TLS Authentication**: Embeds an IND-CPA indistinguishable 32-byte anti-replay HMAC inside TLS 1.3 `ClientHello.legacy_session_id`. Unauthorized probes or replayed handshakes hit the **Ghost Blackhole** (0 bytes returned — zero `ServerHello` and zero self-signed certificate exposure).
-   - **Chrome uTLS Fingerprint**: Standard Chrome TLS 1.3 cipher suites, GREASE, extensions, and standard ALPN (`h2`, `http/1.1`), with `server_name` omitted per RFC 6066 when SNI is empty.
-   - **Zero-Extra-RTT Pipelined Handshake**: Immediately sends a padded binary `TypeHello` frame inside TLS 1.3 and pipelines `TypeOpenTCP` without waiting for an HTTP Upgrade round-trip.
-   - **Dynamic 1–4 Parallel Connection Pool**: Multiple WhyTLS TCP connections attach to the same `SessionID`, eliminating single-TCP Head-of-Line (HoL) blocking.
+   - **Chrome uTLS Fingerprint**: Standard Chrome TLS 1.3 cipher suites, GREASE, extensions, and standard ALPN (`http/1.1`), with `server_name` omitted per RFC 6066 when SNI is empty.
+   - **0-RTT Vision Direct Splice (`TypeVisionOpenTCP = 0x12`)**: Pre-warmed authenticated TLS 1.3 sockets send `TypeVisionOpenTCP` coalesced with the first shaped payload chunk in one write, pad only the first 6 chunks (anti-TLS-in-TLS), then emit a 4-byte `[0x00, 0x00, 0xFF, 0xFF]` marker to enter **100% raw zero-framing TCP BBR direct splice**.
+   - **Legacy Multiplexed Fallback (`TypeHello = 0x01`)**: Supported on the same listener for session heartbeats, `race` mode duplicate streaming, and backwards compatibility with WhyNet v2 clients.
 
-2. **WhyUDP Plane (QUIC)**:
-   - Wraps the raw UDP socket in **`StealthPacketConn`** (19-byte outer header mimicking QUIC 1-RTT Short Header packets `01xxxxxx`).
-   - **Full Long-Header Masking + Random Tail Padding**: QUIC `Initial` / `Handshake` packets (`firstByte & 0x80 != 0`) are 100% XOR-masked and padded (+16..64B), preventing passive DPI from decrypting RFC 9001 Initial keys to inspect SNI, ALPN, or certificates.
-   - **Zero-Double-Encryption Bulk Path**: QUIC 1-RTT data packets (`firstByte & 0x80 == 0`) mask only their first 30 header bytes; payloads remain single-encrypted by QUIC's native TLS 1.3 AEAD.
-   - **100% Silent Drop on Active Probing**: Any UDP packet failing the 8-byte per-packet MAC or Long-Header replay cache is silently discarded before reaching QUIC.
-
-Both planes can share the **same port number** (TCP `:P` + UDP `:P`) or run on **separate ports** (TCP `:P1` + UDP `:P2`).
+2. **WhyUDP Plane (QUIC — v3.0–v3.4)**:
+   - Wraps the raw UDP socket in **`StealthPacketConn`** (19-byte outer header mimicking QUIC 1-RTT Short Header packets `01xxxxxx`), using **single-pass BLAKE2b-256** (`whynet-v3-udp:` key derivation).
+   - **Full Long-Header Masking + Random Tail Padding**: QUIC `Initial` / `Handshake` packets (`firstByte & 0x80 != 0`) are 100% XOR-masked and tail-padded (+16..64B, strictly capped at `MaxStealthUDPPacketSize = 1350` bytes), preventing passive DPI from decrypting RFC 9001 Initial keys.
+   - **Zero-Double-Encryption Bulk Path**: QUIC 1-RTT data packets (`firstByte & 0x80 == 0`) mask only their first **22 header bytes**; payloads remain single-encrypted by QUIC's native TLS 1.3 AEAD.
+   - **100% Silent Drop on Active Probing**: Any UDP packet failing the 8-byte MAC or 5-minute Long-Header `salt` replay cache is silently discarded before reaching QUIC.
+   - **Native QUIC Multi-Stream + RFC 9221 Datagrams**: Every proxied TCP connection opens its own independent QUIC bidirectional stream (`0-RTT` coalesced `NativeOpenTCP`), eliminating cross-stream HoL blocking; proxied UDP datagrams (`<= 1150B`) travel unframed over QUIC Datagrams.
+   - **WhyBBRv3 Congestion Control (v3.4)**: QUICHE bandwidth sampler + 16-RTT `{1.15, 0.90, 1.0×14}` flat ProbeBW cycle, `cwndGain = 1.35 + 0.15` ACK-height cap, non-stalling `0.5×BDP` `ProbeRTT` every 15s, wireless `<= 2 MSS` micro-loss immunity, and `1320B` QUIC `InitialPacketSize` (`1339B` on wire).
 
 ---
 
@@ -29,7 +29,7 @@ Both planes can share the **same port number** (TCP `:P` + UDP `:P`) or run on *
 
 - Pre-shared key: UTF-8 string `token`.
 - Time bucket: `bucket = floor(unix_utc_seconds / 30)` (64-bit signed integer).
-- **Session Auth Digest** (32 bytes):
+- **Session Auth Digest** (32 bytes, used by `TypeHello` control streams):
   ```text
   AuthDigest = SHA256(token || ":" || lowercase_hex(SessionID[16]) || ":" || decimal_ascii(bucket))
   ```
@@ -55,23 +55,24 @@ Before sending a TLS 1.3 `ClientHello`:
 
 ### 3.2 Server Verification & Ghost Blackhole
 
-1. Server reads the raw initial TLS record (`0x16, 0x03, 0x01..0x03, uint16_be(recLen)`).
+1. Server peeks the raw initial TLS record (`0x16, 0x03, 0x01..0x03, uint16_be(recLen)`).
 2. Verifies `raw[5] == 0x01` (`ClientHello`) and `raw[43] == 32`, extracting `sid = raw[44..76]`.
-3. Verifies `sid[16..32]` against `curBucket ± 6` (±3 minutes when virtual UTC clock is calibrated) and checks `sid[0..16]` (`nonce`) against a 10-minute TTL **Replay Cache**.
+3. Verifies `sid[16..32]` against `curBucket ± 8` (±4 minutes when virtual UTC clock is calibrated) and checks `sid[0..16]` (`nonce`) against a 10-minute TTL **Replay Cache**.
 4. **On failure or replay**: Enter **Ghost Blackhole** — silently drain up to 4 KiB over a randomized `1.5s..5.5s` hold timer and close the TCP socket without writing a single byte.
 5. **On success**: Replay the buffered `ClientHello` bytes into the TLS 1.3 server (`ALPN = "http/1.1"`).
 
 ---
 
-## 4. WhyUDP (`StealthPacketConn`) Wire Framing
+## 4. WhyUDP (`StealthPacketConn` v3 Turbo) Wire Framing
 
-Derive key once per process:
+Derive key once per process using **BLAKE2b-256**:
 ```text
-udpKey = SHA256("whynet-v2-udp-v1:" || token)
-keystreamBlock(salt[8], idx) = SHA256(udpKey[32] || salt[8] || uint32_be(idx))
+udpKey = BLAKE2b-256("whynet-v3-udp:" || token)
+keystreamBlock(hdrByte, salt[8], totalLen, blockIdx) =
+    BLAKE2b-256(udpKey[32] || salt[8] || hdrByte[1] || uint16_be(totalLen) || uint32_be(blockIdx))
 ```
 
-### 4.1 Outer Packet Layout (`19 + L + padLen` bytes)
+### 4.1 Outer Packet Layout (`19 + L + padLen` bytes, `<= 1350` bytes)
 
 ```text
  0                   1                   2                   3
@@ -93,22 +94,81 @@ keystreamBlock(salt[8], idx) = SHA256(udpKey[32] || salt[8] || uint32_be(idx))
 ```
 
 - `hdrByte = 0x40 | (salt[0] & 0x3F)` (Fixed Bit = 1, Short Header Bit = 0).
-- `ks0 = keystreamBlock(salt, 0)`.
-- `encLen = uint16(L) ^ uint16_be(ks0[0..2])`.
+- Single-pass `ks0 = keystreamBlock(hdrByte, salt, totalLen, 0)` derives all 3 fields in **one BLAKE2b-256 call**:
+  - `encLen = uint16(L) ^ uint16_be(ks0[0..2])`
+  - `headerMask = ks0[2..24]` (22 bytes)
+  - `macTag = ks0[24..32]` (8 bytes, placed in outer bytes `9..17`)
 - **Masking**:
-  - If `quicPkt[0] & 0x80 != 0` (QUIC Long Header): XOR bytes `0..min(30,L)` with `ks0[2..32]`, XOR remaining bytes with `keystreamBlock(salt, 1..)`, and append `16..64` keystream padding bytes (capped so outer datagram `<= 1320` bytes).
-  - If `quicPkt[0] & 0x80 == 0` (QUIC 1-RTT Short Header): XOR only bytes `0..min(30,L)` with `ks0[2..32]`; `padLen = 0`.
-- **MAC Tag** (8 bytes):
-  ```text
-  tag = SHA256(udpKey[32] || 'M' || hdrByte || salt[8] || uint16_be(encLen) || uint16_be(totalLen) || maskedPayload[0..min(48,L)])[0..8]
-  ```
-- **Server Verification**: Any datagram failing `tag` check or Long-Header `salt` Replay Cache check is **silently dropped**.
+  - If `quicPkt[0] & 0x80 != 0` (QUIC Long Header): XOR bytes `0..min(22,L)` with `ks0[2..24]`, XOR remaining bytes with `keystreamBlock(..., 1..)`, and append `16..64` keystream padding bytes (capped so `totalLen <= 1350` bytes).
+  - If `quicPkt[0] & 0x80 == 0` (QUIC 1-RTT Short Header): XOR only bytes `0..min(22,L)` with `ks0[2..24]`; `padLen = 0`.
+- **Server Verification**: Any datagram failing constant-time `macTag` check, length bounds check, or Long-Header `salt` 5-minute Replay Cache check is **silently dropped**.
 
 ---
 
-## 5. Inner Multiplexed Frame Format (v2)
+## 5. WhyUDP Native QUIC Multi-Stream & Datagram Framing
 
-Both WhyTLS streams and the primary QUIC control/data stream exchange 15-byte big-endian frames:
+After opening QUIC (`ALPN = "h3"`, `InitialPacketSize = 1320`, `EnableDatagrams = true`):
+
+1. **Control Stream (Stream #0)**: Client opens the first QUIC bidirectional stream and sends a padded `TypeHello` (`0x01`) frame; server verifies `AuthDigest`, applies server-side `WhyBBRv3` (or configured CC), and replies with a padded `TypeHelloAck` (`0x02`).
+2. **Proxied TCP Streams (Independent Bidirectional QUIC Streams — 0-RTT)**:
+   - Client opens a fresh QUIC stream per TCP connection and coalesces `NativeOpenTCP` + initial application bytes in a single write:
+     ```text
+     [1B magic = 0x57 ('W')] [EncodedAddr (SOCKS5 format)] [2B padLen] [padLen random bytes] [raw TCP stream bytes...]
+     ```
+   - Server dials target and coalesces `NativeOpenAck` + first response bytes (`WriteNativeOpenAckWithData`):
+     - On success: `[1B status = 0x00] [2B padLen] [padLen random bytes] [raw TCP response bytes...]`
+     - On error: `[1B status = 0x01] [2B msgLen] [utf8_err_msg]`
+   - After the open header/ack, the QUIC stream carries **100% raw unframed bytes** with zero framing overhead.
+3. **Proxied UDP Relay (RFC 9221 QUIC Datagrams)**:
+   - Datagrams `<= 1150` bytes are sent directly over QUIC Datagrams as:
+     ```text
+     [4B assocID (uint32_be)] [EncodedAddr] [UDP payload bytes]
+     ```
+   - Larger datagrams or fallback lanes use `TypeUDPData` (`0x0A`) frames on the control stream.
+
+---
+
+## 6. WhyTLS-Vision 0-RTT Direct Splice (`TypeVisionOpenTCP = 0x12`)
+
+After passing the WhyTLS Ghost Gate and completing TLS 1.3 handshake, the server reads the first v2 frame header:
+- If `Type == 0x01` (`TypeHello`): attaches the connection to the multiplexed WhyTLS pool.
+- If `Type == 0x12` (`TypeVisionOpenTCP`): enters **WhyTLS-Vision 1-to-1 Direct Splice**:
+
+1. **0-RTT Open Frame**:
+   - Standard 15-byte v2 frame (`Version=0x02, Type=0x12, Flags=FlagHighPrio|FlagPadded, StreamID=0, Seq=0`) carrying padded `EncodedAddr` (`32..128` bytes random pad).
+   - Client coalesces this open frame and the first shaped data chunk into **one TLS write** (0-RTT).
+2. **Shaped Handshake Phase (First `VisionStopFrames = 6` Writes per Direction)**:
+   - Each write is split to `<= 15800` bytes (fitting cleanly within a single 16,384B TLS 1.3 record) and framed as:
+     ```text
+     [2B dataLen (uint16_be)] [2B padLen (uint16_be)] [data[dataLen]] [randomPad[padLen]]
+     ```
+   - Chunks with `32 <= dataLen <= 6144` receive `32..224` bytes of random padding to flatten inner TLS ClientHello/ServerHello/Certificate length signatures.
+3. **Zero-Framing Raw Splice Transition**:
+   - Immediately after chunk #6, the sender appends the 4-byte sentinel `[0x00, 0x00, 0xFF, 0xFF]` (`dataLen = 0, padLen = 0xFFFF`).
+   - Both endpoints switch that direction to **100% raw unframed TLS 1.3 I/O** (`64 KiB` pooled `io.CopyBuffer`) for full TCP BBR line rate.
+
+---
+
+## 7. WhyBBRv3 Congestion Controller Profile (`v3.4.0`)
+
+Default congestion controller on both client and server QUIC endpoints (`pkg/transport/whybbr`, `ProfileWhyNet`):
+
+| Parameter | Value | Purpose |
+|---|---|---|
+| `InitialPacketSize` | `1320 B` (`1339 B` wire) | Below 1350B 4G/5G/PPPoE MTU; zero fragmentation |
+| `initialCongestionWindow` | `32` packets (~42 KB) | Fast start without triggering ISP token-bucket burst drops |
+| `highGain` / `highCwndGain` | `2.77` / `1.85` | Quick Startup ramp without saturating shallow buffers |
+| `drainGain` | `0.75` | Smooth post-Startup drain (replaces harsh `0.35×` cliff) |
+| `ProbeBW` pacing cycle | 16-RTT `{1.15, 0.90, 1.0×14}` | Eliminates 8-RTT `{1.25, 0.75}` 1.04s sawtooth |
+| `congestionWindowGain` | `1.35` + `0.15` ACK-height cap | Hard `1.50×BDP` inflight ceiling for shallow 5G queues |
+| `ProbeRTT` | Every `15s`, `150ms`, `max(0.5×BDP, 4 MSS)` | Eliminates 10s 4-packet (`0 Mbps`) stalls |
+| Wireless micro-loss immunity | Ignore isolated `<= 2 MSS` loss | Prevents random 5G wireless drops from throttling steady throughput |
+
+---
+
+## 8. Multiplexed Control Frame Format (`v2`)
+
+Used by `TypeHello`, `TypeHelloAck`, `TypePing`/`TypePong` heartbeats, `mode=race` duplicate racing, and legacy WhyTLS streams:
 
 ```text
 +---------+---------+---------+------------+------------+---------------+------------------+
@@ -124,12 +184,13 @@ Both WhyTLS streams and the primary QUIC control/data stream exchange 15-byte bi
   - `0x03` `OPEN_TCP` — SOCKS5-encoded target address (`0x01` IPv4+port, `0x03` len+domain+port, `0x04` IPv6+port)
   - `0x04` `OPEN_ACK` — `0x00` on success, `0x01 || utf8_err` on failure
   - `0x05` `DATA` — ordered stream chunk (`Seq = 1, 2, 3, ...`)
-  - `0x06` `FIN` — clean half-close carrying final `Seq` (`EOF` delivered once all `< Seq` chunks are read)
+  - `0x06` `FIN` — clean half-close carrying final `Seq`
   - `0x07` `RST` — abrupt stream abort
   - `0x08` `PING` — 8-byte `uint64_be(unix_nano)`
   - `0x09` `PONG` — echoes `PING` payload
-  - `0x0A` `UDP_DATA` — `uint32_be(AssocID) || EncodedAddr || DatagramBytes` (also sent unframed over RFC 9221 QUIC Datagrams when `<= 1150` bytes)
-  - `0x0B` `PAD` — decoy chaff frame (silently discarded by receiver)
+  - `0x0A` `UDP_DATA` — `uint32_be(AssocID) || EncodedAddr || DatagramBytes`
+  - `0x0B` `PAD` — decoy chaff frame (silently discarded)
+  - `0x12` `VISION_OPEN_TCP` — 0-RTT WhyTLS-Vision direct splice open frame (Section 6)
 - `Flags`:
   - `0x01` `FlagDup` — redundant duplicate frame (`race` mode)
   - `0x02` `FlagHighPrio` — control/latency-sensitive frame
@@ -138,25 +199,10 @@ Both WhyTLS streams and the primary QUIC control/data stream exchange 15-byte bi
 
 ---
 
-## 6. Per-Session Dynamic Anti-TLS-in-TLS Padding Curve
-
-Seeded deterministically per session:
-```text
-seed = SHA256("whytls-pad-curve:" || token || ":" || SessionID[16])
-StopFrames = 6 + (seed[0] % 5)          // 6..10 initial frames
-MinPad     = 48 + (seed[1] % 80)        // 48..127 bytes
-MaxPad     = MinPad + 160 + (seed[2] % 240)
-SplitFirst = (seed[3] & 1) == 1
-ChaffProb  = 15 + (seed[4] % 26)        // 15%..40%
-```
-
-- Only frames `0 .. StopFrames-1` (within handshake payload range `80..2048` bytes) are padded/split.
-- All subsequent bulk frames (`>= StopFrames`) carry **0 bytes of padding** (`FlagPadded = 0`, up to `32 KiB` per frame) for maximum wire throughput and minimal mobile CPU usage.
-
----
-
-## 7. Standardized Share URI Format
+## 9. Standardized Share URI Format
 
 ```text
 whynet://<token>@<host>:<tcp_port>?mode=hybrid&insecure=1&pinSHA256=<hex64>[&udpPort=<udp_port>][&sni=<optional_sni>][&up=<mbps>][&down=<mbps>]#<remark>
 ```
+
+Supported `mode` values: `hybrid` (default), `bond`, `udp`, `tls`, `race`.

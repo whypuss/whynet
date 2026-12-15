@@ -1,5 +1,5 @@
-// Package whynet provides the official embeddable Go SDK for the WhyNet v2.1 protocol
-// (WhyTLS Zero-SNI Ghost-TCP Parallel Pool + WhyUDP QUIC dual-plane transport).
+// Package whynet provides the official embeddable Go SDK for the WhyNet v3.4 protocol
+// (WhyTLS-Vision 0-RTT Ghost-TCP + WhyUDP Native QUIC Multi-Stream with WhyBBRv3).
 //
 // Third-party proxy kernels (sing-box, mihomo/Clash.Meta, Xray-core) and mobile/desktop
 // VPN clients can embed WhyNet outbound/inbound support in under 25 lines of Go:
@@ -26,13 +26,19 @@ import (
 	"github.com/whypuss/whynet/pkg/transport"
 )
 
-const Version = "v1.1.3"
+const (
+	// Version is the Go module SDK SemVer release tag.
+	Version = "v1.3.3"
+	// ProtocolVersion is the underlying WhyNet protocol & core release version.
+	ProtocolVersion = "v3.4.0"
+)
 
 // Re-export acceleration modes for convenient single-package imports.
 type Mode = proto.Mode
 
 const (
 	ModeHybrid = proto.ModeHybrid
+	ModeBond   = proto.ModeBond
 	ModeRace   = proto.ModeRace
 	ModeUDP    = proto.ModeUDP
 	ModeTLS    = proto.ModeTLS
@@ -46,7 +52,7 @@ type DialerOptions struct {
 	UDPServer string
 	// Token is the pre-shared WhyNet authentication key.
 	Token string
-	// Mode selects the dual-plane scheduler: "hybrid" (default), "race", "udp", or "tls".
+	// Mode selects the dual-plane scheduler: "hybrid" (default), "bond", "race", "udp", or "tls".
 	Mode Mode
 	// SNI is optional; leave empty ("") for default Zero-SNI WhyTLS Ghost mode.
 	SNI string
@@ -77,7 +83,7 @@ func BuildURI(cfg proto.ClientConfig, remark string) string {
 	return proto.BuildShareURI(cfg, remark)
 }
 
-// NewServer creates an embeddable WhyNet v2.1 (WhyTLS + WhyUDP) server.
+// NewServer creates an embeddable WhyNet v3.4 (WhyTLS-Vision + WhyUDP WhyBBRv3) server.
 func NewServer(cfg *proto.ServerConfig, logger *log.Logger) (*server.Server, error) {
 	return server.New(cfg, logger)
 }
