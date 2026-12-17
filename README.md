@@ -1,6 +1,6 @@
 # WhyNet (`WhyTLS-Vision` + `WhyUDP / WhyBBRv3`)
 
-> **Protocol Core**: `v3.8.0` · **Go SDK Module**: `v1.3.8`（遵循 Go Module SemVer 規範，`github.com/whypuss/whynet` 維持 `v1.x` 無破壞性導入路徑）
+> **Protocol Core**: `v3.8.1` · **Go SDK Module**: `v1.3.9`（遵循 Go Module SemVer 規範，`github.com/whypuss/whynet` 維持 `v1.x` 無破壞性導入路徑）
 
 **WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，把 **WhyTLS-Vision（零 SNI、幽靈前門零證書洩漏、前 6 塊動態填充後切換零幀頭 Raw Direct Splice）** 與 **WhyUDP（單次 BLAKE2b-256 掩碼偽裝、100% 靜默防探測、原生 QUIC 多流 + RFC 9221 Datagram、自研 WhyBBRv3 擁塞控制）** 綁定在統一架構下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**與可選雙平面聚合（`mode=bond`）。
 
