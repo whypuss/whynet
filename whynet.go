@@ -1,5 +1,5 @@
-// Package whynet provides the official embeddable Go SDK for the WhyNet v3.4 protocol
-// (WhyTLS-Vision 0-RTT Ghost-TCP + WhyUDP Native QUIC Multi-Stream with WhyBBRv3).
+// Package whynet provides the official embeddable Go SDK for the WhyNet v3.5 protocol
+// (WhyTLS-Vision 0-RTT Ghost-TCP + WhyUDP Native QUIC Multi-Stream with WhyBBRv3.5).
 //
 // Third-party proxy kernels (sing-box, mihomo/Clash.Meta, Xray-core) and mobile/desktop
 // VPN clients can embed WhyNet outbound/inbound support in under 25 lines of Go:
@@ -28,9 +28,9 @@ import (
 
 const (
 	// Version is the Go module SDK SemVer release tag.
-	Version = "v1.3.3"
+	Version = "v1.3.4"
 	// ProtocolVersion is the underlying WhyNet protocol & core release version.
-	ProtocolVersion = "v3.4.0"
+	ProtocolVersion = "v3.5.0"
 )
 
 // Re-export acceleration modes for convenient single-package imports.
