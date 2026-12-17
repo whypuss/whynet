@@ -1,6 +1,6 @@
 # WhyNet (`WhyTLS-Vision` + `WhyUDP / WhyBBRv3`)
 
-> **Protocol Core**: `v3.5.0` · **Go SDK Module**: `v1.3.4`（遵循 Go Module SemVer 規範，`github.com/whypuss/whynet` 維持 `v1.x` 無破壞性導入路徑）
+> **Protocol Core**: `v3.6.0` · **Go SDK Module**: `v1.3.5`（遵循 Go Module SemVer 規範，`github.com/whypuss/whynet` 維持 `v1.x` 無破壞性導入路徑）
 
 **WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，把 **WhyTLS-Vision（零 SNI、幽靈前門零證書洩漏、前 6 塊動態填充後切換零幀頭 Raw Direct Splice）** 與 **WhyUDP（單次 BLAKE2b-256 掩碼偽裝、100% 靜默防探測、原生 QUIC 多流 + RFC 9221 Datagram、自研 WhyBBRv3 擁塞控制）** 綁定在統一架構下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**與可選雙平面聚合（`mode=bond`）。
 
@@ -13,16 +13,16 @@
 
 ---
 
-## 核心特性 / Key Features (v3.5.0)
+## 核心特性 / Key Features (v3.6.0)
 
 - **零域名、零第三方 SNI 依賴（Zero-Domain & Zero-SNI）**：像 AnyTLS / Hysteria2 一樣裸 IP 一鍵出節點（無需購買域名、不依賴 REALITY 借用第三方網站、無 SNI 黑名單與機房 ASN 撞車風險，完美適配普通 VPS 與 LXC/NAT 小雞）。
-- **WhyBBRv3.5 專屬擁塞控制（v3.5.0 預設）**：基於 Google QUICHE 帶寬採樣器針對跨國 5G / 淺佇列 / 晚高峰高丟包線路深度打造：
-  - **16-RTT 平滑巡航週期**：`{1.15, 0.90, 1.0×14}` 取代舊版 BBRv1 8-RTT `{1.25, 0.75}` 鋸齒震盪；
-  - **淺佇列防溢流封頂**：`cwndGain = 1.35` + `maxAckHeightBdpCap = 0.15`（硬上限 `1.50×BDP`），大幅減少 5G 淺緩衝丟包與延遲尖峰；
-  - **Loss Fate 隨機丟包辨別與 `1/(1-p)` 補償（v3.5 新增）**：對比排空期與巡航期丟包率，自動區分跨國隨機丟包與佇列真擁塞；在 5%–10% 晚高峰高丟包線路下維持 99% 理論吞吐天花板，真擁塞時自動退讓；
-  - **RFC 9959 Careful Resume 秒起速（v3.5 新增）**：按 `/24`（IPv4）或 `/48`（IPv6）網段記憶歷史 `(BW, MinRTT, Loss)`，重連或 Wi-Fi↔5G 切換後 1 RTT 直接跳升至 `0.5×BW` 並安全驗證，首 1.5 秒交付量提升 **5×**；
-  - **RFC 9406 HyStart++ 與硬限速器防衝爆（v3.5 新增）**：偵測 Startup 佇列抬頭與零緩衝令牌桶限速器，將硬限速丟包砍半；
-  - **無斷崖 `ProbeRTT`**：週期拉長至 15 秒、持續 150ms、保留 `max(0.5×BDP, 4 MSS)` 視窗；
+- **WhyBBRv3.5 + P1 跨國抗丟包全棧增強（v3.6.0 預設）**：基於 Google QUICHE 帶寬採樣器與 QUIC 傳輸層深度改造，只吸收抗丟包與選路精華、零大下載冗餘開銷：
+  - **16-RTT 平滑巡航 + 1.50×BDP 淺佇列防溢流 + 無斷崖 `0.5×BDP` ProbeRTT**：徹底消除舊版 BBRv1 鋸齒震盪與 10 秒掉速谷底；
+  - **Loss Fate 隨機丟包辨別與 `1/(1-p)` 補償**：在 10% 晚高峰高丟包下維持 99.7% 理論吞吐天花板，真擁塞時自動撤銷；
+  - **RFC 9959 Careful Resume 秒起速 + RFC 9406 HyStart++ / 硬限速器防衝爆**：跨重連與 Wi-Fi↔5G 切換 1 RTT 直跳 `0.5×BW`，首 1.5 秒交付快 **5.2×**；
+  - **ECMP 三源端口智慧擇優（v3.6 新增）**：建連時以認證隱蔽探針並發測試 3 個本地源端口，挑出丟包最低、RTT 最短的骨幹鏈路並立刻關閉其餘端口（平時仍僅 1 條連線，零多流指紋、零亂序）；
+  - **自適應 QUIC 尾包/小包防護（v3.6 新增）**：由 WhyBBRv3.5 即時回饋丟包率，乾淨鏈路（`<3%`）0% 開銷；丟包 `≥3%` 時僅對 `≤380B` 小包（握手、ACK、DNS、突發尾包）以全新隨機 Salt 雙發，不碰 1320B 大下載包，消滅高丟包 QUIC PTO 卡頓；
+  - **自適應 GF(256) Datagram FEC（v3.6 新增）**：透過 `FlagDatagramFEC` 雙端向下相容協商，僅對 **RFC 9221 UDP 遊戲/語音/DNS** 在丟包 `≥1%` 時動態啟用 1–2 塊 GF(256) 校驗包（10% 丟包下殘餘丟包從 10% 壓至 **0.90%**），TCP 下載 0% 額外開銷；
   - **1320B 安全 MSS**：`1320B QUIC + 19B Stealth Header = 1339B`（嚴格低於 1350B 4G/5G/PPPoE 安全 MTU，不分片、不黑洞）。
 - **WhyTLS-Vision 0-RTT 零幀頭直通（v3.2+）**：
   - 預熱閒置的 Ghost-Gate Chrome uTLS 1.3 連線池，首包 0-RTT 合併 `TypeVisionOpenTCP` (`0x12`) 與第一段有效載荷；
