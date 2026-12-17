@@ -30,9 +30,9 @@ import (
 
 const (
 	// Version is the Go module SDK SemVer release tag.
-	Version = "v1.3.6"
+	Version = "v1.3.7"
 	// ProtocolVersion is the underlying WhyNet protocol & core release version.
-	ProtocolVersion = "v3.7.0"
+	ProtocolVersion = "v3.7.1"
 )
 
 // Re-export acceleration modes for convenient single-package imports.
