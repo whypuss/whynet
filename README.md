@@ -39,17 +39,17 @@
 
 ---
 
-## 模擬跨國 5G 基準測試 / Optional `WhyBBRv3` Benchmark
+## WhyNet v4.1 vs Tsubasa 對比 / Protocol Comparison
 
-啟用 `WHYNET_CC=bbr3` 時，在確定性 5G 跨國高丟包鏈路模擬（`320 Mbps / 140ms RTT / 1.2 MB 淺佇列 / 1.5% 隨機丟包`）下的對比表現：
-
-| 指標 | 舊版 BBRv1 (`1280B`) | `WhyBBRv3` (`WHYNET_CC=bbr3`) | 改善幅度 |
-|---|---:|---:|---:|
-| 平均下載吞吐 | 281.3 Mbps | **299.4 Mbps** | **+18.1 Mbps** |
-| 最低谷底速度 | 98.0 Mbps | **234.6 Mbps** | **+136.6 Mbps** |
-| 速度波動係數 (CV) | 23.6% | **7.4%** | **波動縮小 3.2 倍** |
-| 佇列溢流丟包數 | 2,713 | **1,647** | **-40%** |
-| 最大延遲 (MaxRTT) | 189 ms | **162 ms** | **-27 ms** |
+| 對比維度 | **WhyNet v4.1** | **Tsubasa** |
+|---|---|---|
+| **傳輸平面與容災** | **雙平面異構引擎**：`WhyUDP (QUIC)` + `WhyTLS-Vision (Chrome uTLS 1.3 TCP BBR)`，支援同端口或分端口、TCP ↔ UDP 毫秒級互備與雙平面聚合（`mode=bond`） | 單一 UDP 協議（無 TCP 回落），營運商封鎖或嚴格限速 UDP 時直接斷連 |
+| **低延遲與高吞吐調度** | **RTT 感知智慧調度**：`<65ms` 低延遲鏈路自動優先走 0-RTT `WhyTLS-Vision`（Linux 核心 TCP BBR + TSO/GRO + 零幀頭直通）；`>=65ms` 以 `WhyUDP`（DPLPMTUD `1252→1432B` + Linux `recvmmsg`）為主並保留 Vision 熱備／`bond` 分流 | 依賴單一 UDP 路徑與激進擁塞控制，受限於單路 UDP QoS 令牌桶與用戶態加解密開銷 |
+| **擁塞控制策略** | 預設採用穩健的 **`bbr2`（QUICHE BBR）**，低抖動不自震盪；可按需選開 `WHYNET_CC=bbr3`（WhyBBRv3.5）或 `brutal` | 預設啟用激進擁塞控制（Careful Resume / Loss Fate / Policer Guard），無線淺佇列下較吃調參 |
+| **冷啟動與建連指紋** | **0-Extra-RTT Pipelined WhyUDP + 0-RTT Vision TCP**：預設 1 條直連（0 前置掃描包），多端口 ECMP 改為 `WHYNET_ECMP=3` 選開 | 建連前主動執行多端口 / 包長探測，首連耗時與行為指紋較顯眼 |
+| **抗審查與防重放** | 零域名自簽 + `pinSHA256`、Chrome uTLS + 32B SessionID HMAC 幽靈黑洞 + 6 塊動態填充；WhyUDP `0x00` 控制幀全載荷 **Encrypt-then-MAC + 時間窗防重放** | 側重 UDP 層偽裝與隨機化，缺少 TCP TLS 1.3 備援與雙平面隱蔽切換 |
+| **高丟包與黑洞自癒** | 正常線路 **0 額外開銷**；撞黑洞時被動觸發階梯尺寸自癒（`1220 / 1020 / 720B`），高丟包可選開 `WHYNET_FEC=1`（GF(256) Datagram + Packet FEC） | 預設常駐 FEC、Tail-Loss 重傳與路徑探測，極端持續高丟包開箱表現強但常態資源開銷較高 |
+| **低配與跨平台生態** | `<640 MiB` 自動低記憶體配置、`stealthPeer` 2 分鐘 TTL 回收；配套 `why666` 一鍵腳本、Go SDK 與 `NekoBox` 全平台客戶端 | 以獨立核心／實驗工具為主，低配 NAT 機自適應與主流客戶端整合較有限 |
 
 ---
 
