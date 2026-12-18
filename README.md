@@ -1,10 +1,10 @@
-# WhyNet (`WhyTLS-Vision` + `WhyUDP / WhyBBRv3`)
+# WhyNet (`WhyTLS-Vision` + `WhyUDP`)
 
-> **Protocol Core**: `v3.8.1` · **Go SDK Module**: `v1.3.10`（遵循 Go Module SemVer 規範，`github.com/whypuss/whynet` 維持 `v1.x` 無破壞性導入路徑）
+> **Protocol Core**: `v4.1.0` · **Go SDK Module**: `v1.4.2`（遵循 Go Module SemVer 規範，`github.com/whypuss/whynet` 維持 `v1.x` 無破壞性導入路徑）
 
-**WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，把 **WhyTLS-Vision（零 SNI、幽靈前門零證書洩漏、前 6 塊動態填充後切換零幀頭 Raw Direct Splice）** 與 **WhyUDP（單次 BLAKE2b-256 掩碼偽裝、100% 靜默防探測、原生 QUIC 多流 + RFC 9221 Datagram、自研 WhyBBRv3 擁塞控制）** 綁定在統一架構下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**與可選雙平面聚合（`mode=bond`）。
+**WhyNet** 是一套從零自研的**雙平面抗審查加密代理協議與可嵌入 Go SDK**，將 **WhyTLS-Vision（零 SNI、幽靈前門零證書洩漏、前 6 塊動態填充後切換零幀頭 Raw Direct Splice）** 與 **WhyUDP（單次 BLAKE2b-256 掩碼偽裝、100% 靜默防探測、0-Extra-RTT 管線化原生 QUIC 多流 + RFC 9221 Datagram）** 整合在 **RTT 感知智慧雙平面調度引擎** 下，原生支援**同端口或獨立端口的 TCP ↔ UDP 雙向毫秒級互備**與雙平面聚合（`mode=bond`）。
 
-**WhyNet** is a dual-plane censorship-resistant proxy protocol and embeddable Go SDK combining **WhyTLS-Vision (Zero-SNI Ghost-TCP with 0-RTT pre-warmed pooling & 6-chunk shaping → zero-framing raw TLS splice)** and **WhyUDP (single-pass BLAKE2b-256 QUIC-1RTT header masking, 100% silent-drop anti-probing, native QUIC multi-stream + RFC 9221 Datagrams, and custom WhyBBRv3 congestion control)** with instant bidirectional **TCP ↔ UDP failover**.
+**WhyNet** is a dual-plane censorship-resistant proxy protocol and embeddable Go SDK combining **WhyTLS-Vision (Zero-SNI Ghost-TCP with 0-RTT pre-warmed pooling & 6-chunk shaping → zero-framing raw TCP BBR splice)** and **WhyUDP (single-pass BLAKE2b-256 QUIC masking, 100% silent-drop anti-probing, 0-Extra-RTT pipelined native QUIC multi-stream + RFC 9221 Datagrams, and DPLPMTUD 1432B)** under an **RTT-aware Smart Hybrid scheduler** with instant bidirectional **TCP ↔ UDP failover**.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/whypuss/whynet.svg)](https://pkg.go.dev/github.com/whypuss/whynet)
 [![CI](https://github.com/whypuss/whynet/actions/workflows/ci.yml/badge.svg)](https://github.com/whypuss/whynet/actions/workflows/ci.yml)
@@ -13,42 +13,37 @@
 
 ---
 
-## 核心特性 / Key Features (v3.7.0)
+## 核心特性 / Key Features (v4.1.0)
 
 - **零域名、零第三方 SNI 依賴（Zero-Domain & Zero-SNI）**：像 AnyTLS / Hysteria2 一樣裸 IP 一鍵出節點（無需購買域名、不依賴 REALITY 借用第三方網站、無 SNI 黑名單與機房 ASN 撞車風險，完美適配普通 VPS 與 LXC/NAT 小雞）。
-- **WhyBBRv3.5 + 極端線路自癒全棧增強（v3.7.0 預設）**：基於 Google QUICHE 帶寬採樣器與 QUIC 傳輸層深度改造，正常線路零開銷、極端線路自動覺醒：
-  - **16-RTT 平滑巡航 + 1.50×BDP 淺佇列防溢流 + 無斷崖 `0.5×BDP` ProbeRTT**：徹底消除舊版 BBRv1 鋸齒震盪與 10 秒掉速谷底；
-  - **Loss Fate 隨機丟包辨別與 `1/(1-p)` 補償**：在 10% 晚高峰高丟包下維持 99.7% 理論吞吐天花板，真擁塞時自動撤銷；
-  - **RFC 9959 Careful Resume 秒起速 + RFC 9406 HyStart++ / 硬限速器防衝爆**：跨重連與 Wi-Fi↔5G 切換 1 RTT 直跳 `0.5×BW`，首 1.5 秒交付快 **5.2×**；
-  - **ECMP 三源端口智慧擇優（v3.6）**：建連時以認證隱蔽探針並發測試 3 個本地源端口，挑出丟包最低、RTT 最短的骨幹鏈路並立刻關閉其餘端口（平時仍僅 1 條連線，零多流指紋、零亂序）；
-  - **自適應 QUIC 尾包/小包防護（v3.6）**：由 WhyBBRv3.5 即時回饋丟包率，乾淨鏈路（`<3%`）0% 開銷；丟包 `≥3%` 時僅對 `≤380B` 小包（握手、ACK、DNS、突發尾包）以全新隨機 Salt 雙發，不碰 1320B 大下載包，消滅高丟包 QUIC PTO 卡頓；
-  - **自適應 GF(256) Datagram FEC（v3.6）**：透過 `FlagDatagramFEC` 雙端向下相容協商，僅對 **RFC 9221 UDP 遊戲/語音/DNS** 在丟包 `≥1%` 時動態啟用 1–2 塊 GF(256) 校驗包（10% 丟包下殘餘丟包從 10% 壓至 **0.90%**），TCP 下載 0% 額外開銷；
-  - **極端丟包自覺醒 QUIC 封包級 FEC（v3.7 新增）**：透過 `FlagPacketFEC` 向下相容協商，僅在 WhyBBRv3.5 確認**非擁塞隨機丟包 ≥10%** 時於 `StealthPacketConn` 自動喚醒（`<6%` 休眠，0–9% 線路 **0% 流量與記憶體開銷**；10–15% `K=5,R=1` XOR、≥15% `K=4,R=2` GF(256)），不加重排緩衝（0ms 延遲），20% 爛線路殘餘丟包直降 **4×**（`20% → 5.1%`），且撞限速絕不盲目灌包；
-  - **被動觸發型「包長黑洞自癒」（v3.7 新增）**：正常線路 **0 掃描包**（無 DPI 探測指紋）；僅在「小包 ECMP 探針通、但 1320B 大包連續黑洞」時低調探測 3 個加密階梯尺寸（`1220 / 1020 / 720B`），透過 `StealthCtrlMTUHint` 雙端同步安全上限並透明執行次 MTU 認證分片重組，連 1200B QUIC Initial 都能無縫穿透特定包長黑洞與窄 MTU 鏈路；
-  - **1320B 安全 MSS**：`1320B QUIC + 19B Stealth Header = 1339B`（嚴格低於 1350B 4G/5G/PPPoE 安全 MTU，不分片、不黑洞）。
-- **WhyTLS-Vision 0-RTT 零幀頭直通（v3.2+）**：
-  - 預熱閒置的 Ghost-Gate Chrome uTLS 1.3 連線池，首包 0-RTT 合併 `TypeVisionOpenTCP` (`0x12`) 與第一段有效載荷；
-  - 前 6 次寫入使用動態隨機長度填充打散內層 HTTPS 握手長度指紋（防 TLS-in-TLS DPI）；
-  - 第 6 塊結束自動送出 4-byte `[0x00, 0x00, 0xFF, 0xFF]` 標記，立即切換為 **100% 無幀頭 Raw Direct Splice**（零 15B 幀頭、零重排緩衝、直跑 Linux TCP BBR 滿速）。
-- **WhyUDP 原生多流 + 單次 BLAKE2b-256 掩碼（v3.0+）**：
-  - 每條代理 TCP 連線獨佔獨立原生 QUIC Stream（0-RTT `NativeOpenTCP` + 合併式 `NativeOpenAckWithData`），徹底消除跨流隊頭阻塞；UDP 代理流量優先走 **RFC 9221 QUIC Datagrams**；
-  - `StealthPacketConn` 單次 **BLAKE2b-256** 計算同時導出長度掩碼 + 22B 頭部掩碼 + 8B MAC；Initial/Handshake 全包掩碼 + 隨機尾填充隱藏 SNI/ALPN/證書，1-RTT 數據包僅遮蔽前 22B 頭部（零雙重加密損耗），未授權 UDP 探測包 **100% 靜默丟棄**。
-- **抗主動探測與重放攻擊（Ghost Gate + Anti-Replay）**：
-  - WhyTLS 在 TLS 1.3 `ClientHello.legacy_session_id` 嵌入 32 位元組不可區分隨機 HMAC + 10 分鐘 Nonce 防重放快取 + LXC 記憶體內虛擬 UTC 時鐘校準；未授權探測與重放包**絕不回傳 `ServerHello` 與自簽證書**（0 bytes 幽靈黑洞）。
-- **雙向 TCP ↔ UDP 零等待互備 & 雙平面聚合**：
-  - `hybrid`（預設）：單主通道 WhyUDP + 靜默 WhyTLS-Vision 熱備；UDP 被封或嚴重 QoS 熔斷時 0ms 秒切 WhyTLS-Vision；
-  - `bond`（可選）：針對 TCP/UDP 獨立限速線路，同時聚合 WhyUDP + WhyTLS-Vision 並發分流；
-  - 支援 **同端口（TCP+UDP 共用同一端口）** 或 **獨立端口（`?udpPort=` 分開端口）**。
-- **小記憶體 NAT / OpenWrt 友好（v3.3+ 自適應記憶體保護）**：
-  - 自動偵測主機 RAM：`<640 MiB` 啟用低記憶體配置；`<2 GiB` VPS 自動限制 QUIC 接收窗上限（16/24 MiB）與 Go `GOMEMLIMIT`，避免長時間測速 OOM 或 GC 抖動。
+- **RTT 感知智慧混合調度（v4.1.0 `mode=hybrid` 預設）**：
+  - **低延遲近程鏈路（`minRTT < 65ms`，如區域網 / 港澳台 / 日韓新）**：自動將 **0-RTT `WhyTLS-Vision`（Linux 核心 TCP BBR + 硬體 TSO/GRO + 100% 無幀頭直通）** 提升為主力 TCP 通道，在低延遲環境下吞吐超越用戶態 QUIC 並降低延遲；`WhyUDP` 同步保持活躍，負責 Full-Cone UDP Datagram 與 TCP 受阻時毫秒級容災。
+  - **高延遲跨國鏈路（`minRTT >= 65ms`，如跨洲長距離 WAN）**：以 **`WhyUDP`（QUIC + BBR）** 為主力通道，並在非低記憶體主機預熱最多 **4 條** `WhyTLS-Vision` 備援池，當 UDP 遇封鎖或嚴重 QoS 劣化時 0ms 秒切 `WhyTLS-Vision`。
+- **WhyUDP v4.0 傳輸與高吞吐引擎**：
+  - **RFC 8899 DPLPMTUD 動態擴容（`1252B → 1432B`）**：Initial 握手維持 `1252B`（外層封裝後 `<= 1350B`，不觸發 4G/5G/PPPoE 分片）；進入 1-RTT 後自動探測並收斂至 **`1432B` 內層 QUIC Payload（`1451B` 外層）**，嚴格貼合 `quic-go` `1452B` 接收緩衝與 `1500B` 以太網 MTU。
+  - **0-Extra-RTT Pipelined WhyUDP**：客戶端發出 `TypeHello` 後免等待 `TypeHelloAck` 即刻掛載車道並管線化發起業務流（Server 端嚴格閘控未完成 `verifyHello` 的 early streams），建連首波節省 1 個完整 RTT。
+  - **Linux `recvmmsg` 批次收包（v4.0 預設啟用）**：透過 `batchStealthPacketConn` 單次系統呼叫最多批次讀取 **32 個 UDP 封包**（支援 IPv4 與雙棧 `[::]:port`），並自動設定 `IP_PMTUDISC_DO` / `IPV6_PMTUDISC_DO` DF 位元；同時不對外暴露 `SyscallConn()`，防止 `quic-go` 繞過 `StealthPacketConn` 掩碼，可用 `WHYNET_OOB=0` 關閉。
+  - **穩健預設 BBR + 選開高丟包增強套件**：預設採用經過實戰驗證的 QUICHE BBR 標準模型（`bbr2`），確保乾淨鏈路 **0 探針、0 啟動延遲與 0 頻寬稅**；需要極端弱網對抗時，可選開 **`WHYNET_CC=bbr3`（WhyBBRv3.5 + 自適應 Tail-Loss Guard）**、**`WHYNET_ECMP=3`（3 源端口 ECMP 擇優）** 與 **`WHYNET_FEC=1`（GF(256) Datagram FEC + 極端丟包封包級 FEC）**。
+  - **被動觸發型「包長黑洞自癒」**：正常鏈路 **0 掃描包**；僅在 `1252B` QUIC Initial 連續超時時低調探測 3 個加密階梯尺寸（`1220 / 1020 / 720B`），透過 `StealthCtrlMTUHint` 同步安全上限並透明執行次 MTU 認證分片重組。
+- **StealthPacketConn 單次 BLAKE2b-256 掩碼 & Encrypt-then-MAC（v4.0 加固）**：
+  - 單次 **BLAKE2b-256** 計算同時導出長度掩碼 + 22B 頭部掩碼 + 8B MAC；Initial/Handshake 全包掩碼 + 隨機尾填充隱藏 SNI/ALPN/證書，1-RTT 數據包僅遮蔽前 22B 頭部（零雙重加密損耗），未授權 UDP 探測包 **100% 靜默丟棄**。
+  - 所有 `0x00` 內部控制/分片/FEC 幀採用全載荷 **Encrypt-then-MAC**（`ctrlPayloadTag`）驗證，並對 `ECMPReq` / `SizeReq` / `MTUHint` / `Frag` 首片強制執行 10 分鐘 `ReplayCache` 防重放，消除 Replay Oracle 與位元翻轉篡改風險。
+  - 伺服器端 `stealthPeer` 狀態表設有 `4096` 上限與 **2 分鐘空閒 TTL 自動清理**，避免移動端 NAT 重綁造成記憶體緩慢增長。
+- **WhyTLS-Vision 0-RTT 零幀頭直通 & Ghost Gate 抗主動探測**：
+  - 預熱閒置的 Ghost-Gate Chrome uTLS 1.3 連線池，首包 0-RTT 合併 `TypeVisionOpenTCP` (`0x12`) 與第一段有效載荷；前 6 次寫入使用動態隨機長度填充打散內層 TLS 握手特徵，隨後送出 `[0x00, 0x00, 0xFF, 0xFF]` 標記切換為 **100% 無幀頭 Raw Direct Splice**。
+  - TLS 1.3 `ClientHello.legacy_session_id` 嵌入 32 位元組不可區分隨機 HMAC + 10 分鐘 Nonce 防重放快取 + LXC 記憶體內虛擬 UTC 時鐘校準；未授權探測與重放包**絕不回傳 `ServerHello` 與自簽證書**（0 bytes 幽靈黑洞）。
+- **雙向 TCP ↔ UDP 互備 & 雙平面聚合**：
+  - 支援 `hybrid`（預設 RTT 智慧調度）、`bond`（雙平面聚合：同時分流 WhyUDP + WhyTLS-Vision）、`udp`、`tls`、`race`（雙通道冗餘競速），並支援 **同端口（TCP+UDP 共用）** 或 **獨立端口（`?udpPort=`）**。
+- **小記憶體 NAT / OpenWrt 友好（自適應記憶體保護）**：
+  - 自動偵測主機 RAM：`<640 MiB` 啟用低記憶體配置（`2 MiB` UDP 緩衝、`2/4 MiB` QUIC 接收窗、Vision 預熱上限 `1`）；一般主機預設 `16 MiB` UDP 緩衝；`<2 GiB` VPS 自動限制 QUIC 最大接收窗（`16 / 24 MiB`）與 `GOMEMLIMIT`。
 
 ---
 
-## 模擬跨國 5G 基準測試 / WhyBBRv3 Benchmark
+## 模擬跨國 5G 基準測試 / Optional `WhyBBRv3` Benchmark
 
-確定性 5G 跨國鏈路模擬（`320 Mbps / 140ms RTT / 1.2 MB 淺佇列 / 1.5% 隨機丟包`）：
+啟用 `WHYNET_CC=bbr3` 時，在確定性 5G 跨國高丟包鏈路模擬（`320 Mbps / 140ms RTT / 1.2 MB 淺佇列 / 1.5% 隨機丟包`）下的對比表現：
 
-| 指標 | 舊版 BBRv1 (`1280B`) | WhyNet v3.4.0 WhyBBRv3 (`1320B`) | 改善幅度 |
+| 指標 | 舊版 BBRv1 (`1280B`) | `WhyBBRv3` (`WHYNET_CC=bbr3`) | 改善幅度 |
 |---|---:|---:|---:|
 | 平均下載吞吐 | 281.3 Mbps | **299.4 Mbps** | **+18.1 Mbps** |
 | 最低谷底速度 | 98.0 Mbps | **234.6 Mbps** | **+136.6 Mbps** |
@@ -62,10 +57,10 @@
 
 ```mermaid
 flowchart LR
-    App["Core / App\n(sing-box, mihomo, NekoBox)"] --> Dialer["whynet.Dialer\n(Hybrid / Bond / Failover Scheduler)"]
-    Dialer -->|"WhyTLS-Vision (0-RTT Pool)\nChrome uTLS + Zero-SNI + Ghost HMAC\n6 Shaped Chunks -> Raw Direct Splice"| Gate["WhyTLS Ghost Gate\n(0-Cert-Leak + Anti-Replay)"]
-    Dialer -->|"WhyUDP (Native QUIC Multi-Stream)\nWhyBBRv3 + 1320B MSS\nSingle-Pass BLAKE2b-256 (19B Hdr)"| UDPGate["StealthPacketConn\n(100% Silent Drop Probers)"]
-    Gate --> Sess["WhyNet Server v3.4\n(Vision Splice + QUIC Native + Datagram)"]
+    App["Core / App\n(sing-box, mihomo, NekoBox)"] --> Dialer["whynet.Dialer\n(RTT-Aware Hybrid / Bond / Failover)"]
+    Dialer -->|"WhyTLS-Vision (0-RTT Pool, Primary on <65ms)\nChrome uTLS + Zero-SNI + Ghost HMAC\n6 Shaped Chunks -> Raw Direct Splice"| Gate["WhyTLS Ghost Gate\n(0-Cert-Leak + Anti-Replay)"]
+    Dialer -->|"WhyUDP (0-Extra-RTT Pipelined QUIC)\nDPLPMTUD 1252->1432B + recvmmsg\nBLAKE2b-256 + Encrypt-then-MAC Ctrl"| UDPGate["StealthPacketConn\n(100% Silent Drop Probers)"]
+    Gate --> Sess["WhyNet Server v4.1\n(Vision Splice + QUIC Native + Datagram)"]
     UDPGate --> Sess
     Sess --> Target["Target TCP / Full-Cone UDP\n(or Core Inbound Router)"]
 ```
@@ -104,7 +99,7 @@ func main() {
 	// 可選：掛載底層 Socket 保護（如 Android VpnService.protect(fd) 或前置代理鏈）
 	// d.SetSocketHooks(customDialTCP, customListenUDP)
 
-	// 1. 代理任意 TCP 連線（WhyUDP WhyBBRv3 原生多流 <-> WhyTLS-Vision 0-RTT 直通）
+	// 1. 代理任意 TCP 連線（RTT 智慧調度 WhyTLS-Vision 0-RTT 直通 <-> WhyUDP 原生多流）
 	hc := &http.Client{
 		Transport: &http.Transport{DialContext: d.DialContext},
 	}
@@ -139,7 +134,7 @@ _ = srv.Start()
 
 完整 **`sing-box`** / **`mihomo` (Clash.Meta)** 適配器範本與協議規範請參閱：
 - **[內核與客戶端接入指南 (`docs/INTEGRATION.md`)](docs/INTEGRATION.md)**
-- **[WhyNet v3.4 線格式協議規範 (`docs/PROTOCOL_SPEC.md`)](docs/PROTOCOL_SPEC.md)**
+- **[WhyNet v4.1 線格式協議規範 (`docs/PROTOCOL_SPEC.md`)](docs/PROTOCOL_SPEC.md)**
 
 ---
 
@@ -186,12 +181,12 @@ whynet://<token>@<host>:<tcp_port>?mode=hybrid&insecure=1&pinSHA256=<sha256_hex>
 
 | 參數 | 說明 |
 |---|---|
-| `mode` | `hybrid`（預設：單主 WhyUDP + 0ms WhyTLS-Vision 互備，低關聯高穩定）<br>`bond`（雙平面聚合：同時分流 WhyUDP + WhyTLS-Vision，適合 TCP/UDP 獨立限速線路）<br>`udp`（純 WhyUDP 優先 + 斷線回退 WhyTLS-Vision）<br>`tls`（純 WhyTLS-Vision 0-RTT 直通）<br>`race`（雙通道冗餘競速，極致抗丟包） |
+| `mode` | `hybrid`（預設：RTT 感知智慧雙平面 — `<65ms` 優先 0-RTT `WhyTLS-Vision`，`>=65ms` 以 `WhyUDP` 為主並保留 0ms 雙向互備）<br>`bond`（雙平面聚合：同時分流 WhyUDP + WhyTLS-Vision，適合 TCP/UDP 獨立限速線路）<br>`udp`（純 WhyUDP 優先 + 斷線回退 WhyTLS-Vision）<br>`tls`（純 WhyTLS-Vision 0-RTT 直通）<br>`race`（雙通道冗餘競速，極致抗丟包） |
 | `pinSHA256` | 伺服器證書 SHA-256 指紋（零域名下防中間人攻擊） |
 | `insecure` | `1`（允許自簽證書並配合 `pinSHA256` 校驗） |
 | `udpPort` | 選填；當 TCP 與 UDP 使用不同端口時指定外部 UDP 端口（預設與 TCP 同端口） |
 | `sni` | 選填；預設留空即啟用 **WhyTLS 零 SNI 模式** |
-| `up` / `down` | 選填；頻寬提示（Mbps，0 = 由 WhyBBRv3 自動探測） |
+| `up` / `down` | 選填；頻寬提示（Mbps，0 = 由 BBR 自動探測） |
 
 ---
 
@@ -200,13 +195,16 @@ whynet://<token>@<host>:<tcp_port>?mode=hybrid&insecure=1&pinSHA256=<sha256_hex>
 WhyNet 會根據系統總記憶體自動選擇標準（`≥2 GiB`）、輕量 VPS（`640 MiB–2 GiB`）或低記憶體 NAT/路由器（`<640 MiB`）設定檔，亦可透過環境變數微調：
 
 ```bash
-WHYNET_CC=bbr3            # 擁塞控制：bbr3 (預設 WhyBBRv3) | bbr2 (舊版) | cubic | brutal
-WHYNET_LOW_MEM=1          # 強制低記憶體設定檔（512MB NAT VPS / OpenWrt 推薦）
-WHYNET_SOCKBUF_KB=2048    # 單個 UDP socket 核心收發緩衝（預設 7168 / 低記憶體 2048）
-WHYNET_QUIC_STREAM_MB=2   # 初始 QUIC 單流接收窗（預設 8MB / 低記憶體 2MB）
-WHYNET_QUIC_CONN_MB=4     # 初始 QUIC 連線接收窗（預設 16MB / 低記憶體 4MB）
-WHYNET_REORDER_KB=256     # Legacy mux 單流亂序重排預算（預設 1024 / 低記憶體 256）
-WHYNET_OOB=1              # 實驗性啟用 Linux UDP GSO/OOB 批次發包（預設關閉以確保跨系統相容）
+WHYNET_CC=bbr2                 # 擁塞控制：bbr2 (預設 QUICHE BBR) | bbr3 (WhyBBRv3.5) | cubic | brutal
+WHYNET_BBR_PROFILE=standard    # bbr2 設定檔：standard | conservative | aggressive
+WHYNET_ECMP=3                  # 選開 3 源端口 ECMP 擇優（預設 1 條直連，0 額外探針）
+WHYNET_FEC=1                   # 選開自適應 Datagram/Packet FEC（WHYNET_CC=bbr3 時亦會啟用）
+WHYNET_OOB=0                   # 關閉 Linux recvmmsg 批次收包（預設啟用；DF 位元仍保留給 DPLPMTUD）
+WHYNET_LOW_MEM=1               # 強制低記憶體設定檔（512MB NAT VPS / OpenWrt 推薦）
+WHYNET_SOCKBUF_KB=16384        # 單個 UDP socket 核心收發緩衝（預設 16384 KB / 低記憶體 2048 KB）
+WHYNET_QUIC_STREAM_MB=8        # 初始 QUIC 單流接收窗（預設 8MB / 低記憶體 2MB）
+WHYNET_QUIC_CONN_MB=16         # 初始 QUIC 連線接收窗（預設 16MB / 低記憶體 4MB）
+WHYNET_REORDER_KB=1024         # Legacy mux 單流亂序重排預算（預設 1024 KB / 低記憶體 256 KB）
 ```
 
 > 在 1GB AWS/VPS 跑高速下載時，如遇到 `tc -s qdisc` 顯示 `fq` 佇列 `flows_plimit` 丟包，可執行 `tc qdisc replace dev <nic> root fq flow_limit 1000` 進一步提升單連線發包平滑度。

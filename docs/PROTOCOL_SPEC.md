@@ -1,6 +1,6 @@
-# WhyNet v3.4 Wire Protocol Specification (`WhyTLS-Vision` + `WhyUDP / WhyBBRv3`)
+# WhyNet v4.1 Wire Protocol Specification (`WhyTLS-Vision` + `WhyUDP`)
 
-This document specifies the complete wire format of **WhyNet v3.4**, enabling clean-room implementations in Go, Rust, C/C++, Swift, or Kotlin.
+This document specifies the complete wire format of **WhyNet v4.1**, enabling clean-room implementations in Go, Rust, C/C++, Swift, or Kotlin.
 
 ---
 
@@ -8,20 +8,22 @@ This document specifies the complete wire format of **WhyNet v3.4**, enabling cl
 
 WhyNet combines two independent encrypted transport planes sharing the same pre-shared `token` and certificate pin (`pinSHA256`), runnable on either a **single shared port** (TCP `:P` + UDP `:P`) or **separate ports** (TCP `:P1` + UDP `:P2`):
 
-1. **WhyTLS-Vision Plane (TCP — v3.2+)**:
+1. **WhyTLS-Vision Plane (TCP — v3.2–v4.1)**:
    - **Zero-SNI by default**: No domain name and no third-party SNI borrowing (eliminates SNI blacklists and ASN-mismatch fingerprints).
    - **Ghost Gate Pre-TLS Authentication**: Embeds an IND-CPA indistinguishable 32-byte anti-replay HMAC inside TLS 1.3 `ClientHello.legacy_session_id`. Unauthorized probes or replayed handshakes hit the **Ghost Blackhole** (0 bytes returned — zero `ServerHello` and zero self-signed certificate exposure).
    - **Chrome uTLS Fingerprint**: Standard Chrome TLS 1.3 cipher suites, GREASE, extensions, and standard ALPN (`http/1.1`), with `server_name` omitted per RFC 6066 when SNI is empty.
    - **0-RTT Vision Direct Splice (`TypeVisionOpenTCP = 0x12`)**: Pre-warmed authenticated TLS 1.3 sockets send `TypeVisionOpenTCP` coalesced with the first shaped payload chunk in one write, pad only the first 6 chunks (anti-TLS-in-TLS), then emit a 4-byte `[0x00, 0x00, 0xFF, 0xFF]` marker to enter **100% raw zero-framing TCP BBR direct splice**.
+   - **RTT-Aware Smart Hybrid (`v4.1`)**: In `mode=hybrid`, links with measured `RTT < 65ms` promote pre-warmed `WhyTLS-Vision` (up to 4 pooled lanes on non-low-memory hosts) as primary TCP plane to leverage kernel TCP BBR + hardware TSO/GRO, while keeping `WhyUDP` active for UDP datagrams and instant failover.
    - **Legacy Multiplexed Fallback (`TypeHello = 0x01`)**: Supported on the same listener for session heartbeats, `race` mode duplicate streaming, and backwards compatibility with WhyNet v2 clients.
 
-2. **WhyUDP Plane (QUIC — v3.0–v3.4)**:
-   - Wraps the raw UDP socket in **`StealthPacketConn`** (19-byte outer header mimicking QUIC 1-RTT Short Header packets `01xxxxxx`), using **single-pass BLAKE2b-256** (`whynet-v3-udp:` key derivation).
+2. **WhyUDP Plane (QUIC — v3.0–v4.1)**:
+   - Wraps the raw UDP socket in **`StealthPacketConn`** (19-byte outer header mimicking QUIC 1-RTT Short Header packets `01xxxxxx`), using **single-pass BLAKE2b-256** (`whynet-v3-udp:` key derivation). On Linux, `batchStealthPacketConn` enables `recvmmsg` batching (up to 32 packets/syscall) and `IP_PMTUDISC_DO` / `IPV6_PMTUDISC_DO` by default (`WHYNET_OOB=0` to disable).
    - **Full Long-Header Masking + Random Tail Padding**: QUIC `Initial` / `Handshake` packets (`firstByte & 0x80 != 0`) are 100% XOR-masked and tail-padded (+16..64B, strictly capped at `MaxStealthUDPPacketSize = 1350` bytes), preventing passive DPI from decrypting RFC 9001 Initial keys.
-   - **Zero-Double-Encryption Bulk Path**: QUIC 1-RTT data packets (`firstByte & 0x80 == 0`) mask only their first **22 header bytes**; payloads remain single-encrypted by QUIC's native TLS 1.3 AEAD.
-   - **100% Silent Drop on Active Probing**: Any UDP packet failing the 8-byte MAC or 5-minute Long-Header `salt` replay cache is silently discarded before reaching QUIC.
-   - **Native QUIC Multi-Stream + RFC 9221 Datagrams**: Every proxied TCP connection opens its own independent QUIC bidirectional stream (`0-RTT` coalesced `NativeOpenTCP`), eliminating cross-stream HoL blocking; proxied UDP datagrams (`<= 1150B`) travel unframed over QUIC Datagrams.
-   - **WhyBBRv3 Congestion Control (v3.4)**: QUICHE bandwidth sampler + 16-RTT `{1.15, 0.90, 1.0×14}` flat ProbeBW cycle, `cwndGain = 1.35 + 0.15` ACK-height cap, non-stalling `0.5×BDP` `ProbeRTT` every 15s, wireless `<= 2 MSS` micro-loss immunity, and `1320B` QUIC `InitialPacketSize` (`1339B` on wire).
+   - **DPLPMTUD `1252B → 1432B` (`v4.0`)**: Starts with `InitialPacketSize = 1252` (`<= 1350B` outer wire) and discovers up to `MaxInnerQUICPacketSize = 1432` bytes (`MaxOuterUDPPacketSize = 1451B` on wire, fitting both `quic-go`'s `1452B` receive buffer and `1500B` Ethernet MTU).
+   - **Zero-Double-Encryption Bulk Path + Encrypt-then-MAC Control Frames**: QUIC 1-RTT data packets (`firstByte & 0x80 == 0`) mask only their first **22 header bytes**; payloads remain single-encrypted by QUIC's native TLS 1.3 AEAD. Internal `0x00` control/frag/FEC datagrams (`StealthCtrlPrefix = 0x00`) use a full-payload keyed BLAKE2b-256 Encrypt-then-MAC (`ctrlPayloadTag`).
+   - **100% Silent Drop on Active Probing & Peer Reaper**: Any UDP packet failing the 8-byte MAC or 10-minute `ReplayCache` check (Long-Header `salt` plus `ECMPReq`, `SizeReq`, `MTUHint`, and `Frag` seq=0) is silently discarded before reaching QUIC. Server per-peer states are bounded to `4096` entries with a 2-minute idle TTL reaper.
+   - **0-Extra-RTT Pipelined WhyUDP + RFC 9221 Datagrams (`v4.0`)**: Client attaches the UDP lane immediately after sending `TypeHello` on Stream 0 without waiting for `TypeHelloAck`, and opens per-TCP-connection independent QUIC bidirectional streams (`0-RTT` coalesced `NativeOpenTCP`); proxied UDP datagrams (`<= 1150B`) travel unframed over QUIC Datagrams.
+   - **Congestion Control & Opt-In Loss Enhancements**: Defaults to proven QUICHE `bbr2` (`ProfileStandard`, or `ProfileConservative` on `<640 MiB` hosts); `WhyBBRv3.5` (`WHYNET_CC=bbr3`), 3-port ECMP racing (`WHYNET_ECMP=3`), and adaptive GF(256) Datagram/Packet FEC (`WHYNET_FEC=1`) remain opt-in for zero clean-link overhead.
 
 ---
 
@@ -72,7 +74,7 @@ keystreamBlock(hdrByte, salt[8], totalLen, blockIdx) =
     BLAKE2b-256(udpKey[32] || salt[8] || hdrByte[1] || uint16_be(totalLen) || uint32_be(blockIdx))
 ```
 
-### 4.1 Outer Packet Layout (`19 + L + padLen` bytes, `<= 1350` bytes)
+### 4.1 Outer Packet Layout (`19 + L + padLen` bytes; `<= 1350B` Initial / `<= 1451B` 1-RTT via DPLPMTUD)
 
 ```text
  0                   1                   2                   3
@@ -98,18 +100,19 @@ keystreamBlock(hdrByte, salt[8], totalLen, blockIdx) =
   - `encLen = uint16(L) ^ uint16_be(ks0[0..2])`
   - `headerMask = ks0[2..24]` (22 bytes)
   - `macTag = ks0[24..32]` (8 bytes, placed in outer bytes `9..17`)
-- **Masking**:
-  - If `quicPkt[0] & 0x80 != 0` (QUIC Long Header): XOR bytes `0..min(22,L)` with `ks0[2..24]`, XOR remaining bytes with `keystreamBlock(..., 1..)`, and append `16..64` keystream padding bytes (capped so `totalLen <= 1350` bytes).
+- **Masking & Authentication**:
+  - If `quicPkt[0] & 0x80 != 0` (QUIC Long Header): XOR bytes `0..min(22,L)` with `ks0[2..24]`, XOR remaining bytes with `keystreamBlock(..., 1..)`, and append `16..64` keystream padding bytes (capped so `totalLen <= MaxStealthUDPPacketSize = 1350` bytes).
+  - If `quicPkt[0] == 0x00` (`StealthCtrlPrefix`, internal control/frag/FEC datagram): XOR the entire payload with `ks0[2..24]` + `keystreamBlock(..., 1..)`, and overwrite `macTag` with the 8-byte full-payload Encrypt-then-MAC `BLAKE2b-256(key, 'C' || hdrByte || salt[8] || uint16_be(totalLen) || uint16_be(encLen) || maskedPayload)[0..8]`.
   - If `quicPkt[0] & 0x80 == 0` (QUIC 1-RTT Short Header): XOR only bytes `0..min(22,L)` with `ks0[2..24]`; `padLen = 0`.
-- **Server Verification**: Any datagram failing constant-time `macTag` check, length bounds check, or Long-Header `salt` 5-minute Replay Cache check is **silently dropped**.
+- **Server Verification**: Any datagram failing constant-time `macTag` check, length bounds check, or 10-minute `ReplayCache` check (Long-Header `salt`, `StealthCtrlECMPReq`, `StealthCtrlSizeReq`, `StealthCtrlMTUHint`, and `StealthCtrlFrag` seq=0) is **silently dropped**.
 
 ---
 
 ## 5. WhyUDP Native QUIC Multi-Stream & Datagram Framing
 
-After opening QUIC (`ALPN = "h3"`, `InitialPacketSize = 1320`, `EnableDatagrams = true`):
+After opening QUIC (`ALPN = "h3"`, `InitialPacketSize = 1252` with DPLPMTUD up to `1432B` inner / `1451B` outer, `EnableDatagrams = true`):
 
-1. **Control Stream (Stream #0)**: Client opens the first QUIC bidirectional stream and sends a padded `TypeHello` (`0x01`) frame; server verifies `AuthDigest`, applies server-side `WhyBBRv3` (or configured CC), and replies with a padded `TypeHelloAck` (`0x02`).
+1. **Control Stream (Stream #0 — Pipelined 0-Extra-RTT)**: Client opens Stream 0 and writes a padded `TypeHello` (`0x01`) frame (with `FlagDatagramFEC | FlagPacketFEC` enabled when `WHYNET_FEC=1` or `WHYNET_CC=bbr3`), then attaches the UDP lane immediately without blocking on `TypeHelloAck`. Server accepts streams into a bounded early queue until Stream 0 arrives and `verifyHello` succeeds, applies the configured CC, replies with a padded `TypeHelloAck` (`0x02`), and then dispatches any pipelined proxy streams.
 2. **Proxied TCP Streams (Independent Bidirectional QUIC Streams — 0-RTT)**:
    - Client opens a fresh QUIC stream per TCP connection and coalesces `NativeOpenTCP` + initial application bytes in a single write:
      ```text
@@ -149,13 +152,13 @@ After passing the WhyTLS Ghost Gate and completing TLS 1.3 handshake, the server
 
 ---
 
-## 7. WhyBBRv3 Congestion Controller Profile (`v3.4.0`)
+## 7. Congestion Control Profiles (`bbr2` Default & Opt-In `WhyBBRv3.5`)
 
-Default congestion controller on both client and server QUIC endpoints (`pkg/transport/whybbr`, `ProfileWhyNet`):
+Since `v3.8.2` / `v4.0`, WhyUDP defaults to proven QUICHE `bbr2` (`ProfileStandard`, or `ProfileConservative` on `<640 MiB` low-memory hosts) with `InitialPacketSize = 1252` + DPLPMTUD up to `1432B` (`1451B` outer). Opt in to `WhyBBRv3.5` via `WHYNET_CC=bbr3` (`pkg/transport/whybbr`, `ProfileWhyNet`):
 
-| Parameter | Value | Purpose |
+| Parameter | Value (`WHYNET_CC=bbr3`) | Purpose |
 |---|---|---|
-| `InitialPacketSize` | `1320 B` (`1339 B` wire) | Below 1350B 4G/5G/PPPoE MTU; zero fragmentation |
+| `InitialPacketSize` / Max 1-RTT | `1252 B` → `1432 B` (`1451 B` wire) | Safe Initial handshake + DPLPMTUD Ethernet MTU convergence |
 | `initialCongestionWindow` | `32` packets (~42 KB) | Fast start without triggering ISP token-bucket burst drops |
 | `highGain` / `highCwndGain` | `2.77` / `1.85` | Quick Startup ramp without saturating shallow buffers |
 | `drainGain` | `0.75` | Smooth post-Startup drain (replaces harsh `0.35×` cliff) |

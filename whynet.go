@@ -1,7 +1,8 @@
-// Package whynet provides the official embeddable Go SDK for the WhyNet v3.7 protocol
-// (WhyTLS-Vision 0-RTT Ghost-TCP + WhyUDP Native QUIC Multi-Stream with WhyBBRv3.5,
-// ECMP Smart Source-Port Selection, Adaptive Tail-Loss Guard, GF(256) Datagram FEC,
-// Extreme-Loss QUIC Packet FEC & Passive Size-Blackhole Self-Healing).
+// Package whynet provides the official embeddable Go SDK for the WhyNet v4.1 protocol
+// (RTT-aware Smart Hybrid Dual-Plane Scheduler: 0-RTT WhyTLS-Vision Ghost-TCP +
+// 0-Extra-RTT Pipelined WhyUDP Native QUIC Multi-Stream with DPLPMTUD 1252->1432B,
+// Linux recvmmsg batching, Encrypt-then-MAC & Anti-Replay control frames, and opt-in
+// WhyBBRv3.5 / ECMP / GF(256) FEC / Passive Size-Blackhole Self-Healing).
 //
 // Third-party proxy kernels (sing-box, mihomo/Clash.Meta, Xray-core) and mobile/desktop
 // VPN clients can embed WhyNet outbound/inbound support in under 25 lines of Go:
@@ -30,9 +31,9 @@ import (
 
 const (
 	// Version is the Go module SDK SemVer release tag.
-	Version = "v1.4.0"
+	Version = "v1.4.2"
 	// ProtocolVersion is the underlying WhyNet protocol & core release version.
-	ProtocolVersion = "v4.0.0"
+	ProtocolVersion = "v4.1.0"
 )
 
 // Re-export acceleration modes for convenient single-package imports.
@@ -85,7 +86,7 @@ func BuildURI(cfg proto.ClientConfig, remark string) string {
 	return proto.BuildShareURI(cfg, remark)
 }
 
-// NewServer creates an embeddable WhyNet v3.4 (WhyTLS-Vision + WhyUDP WhyBBRv3) server.
+// NewServer creates an embeddable WhyNet v4.1 (WhyTLS-Vision + WhyUDP) server.
 func NewServer(cfg *proto.ServerConfig, logger *log.Logger) (*server.Server, error) {
 	return server.New(cfg, logger)
 }

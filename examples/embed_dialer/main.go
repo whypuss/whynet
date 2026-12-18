@@ -22,11 +22,11 @@ func main() {
 	defer targetLn.Close()
 	go func() {
 		_ = http.Serve(targetLn, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte("Hello from embedded WhyNet v3.4 (WhyTLS-Vision + WhyUDP WhyBBRv3)!"))
+			_, _ = w.Write([]byte("Hello from embedded WhyNet v4.1 (WhyTLS-Vision + WhyUDP)!"))
 		}))
 	}()
 
-	// 2. Start an embedded WhyNet v3.4 server (Zero-SNI WhyTLS-Vision + WhyUDP WhyBBRv3).
+	// 2. Start an embedded WhyNet v4.1 server (Zero-SNI WhyTLS-Vision + WhyUDP).
 	token, _ := proto.GenerateToken(16)
 	srv, err := whynet.NewServer(&proto.ServerConfig{
 		Listen: "127.0.0.1:0",

@@ -14,7 +14,7 @@ go get github.com/whypuss/whynet@latest
 
 ## 2. Minimal Outbound Integration (20 Lines)
 
-`whynet.Dialer` manages lazy connection setup, bidirectional **WhyUDP (QUIC + WhyBBRv3) ↔ WhyTLS-Vision (0-RTT Direct Splice)** instant failover, optional dual-plane bonding (`mode=bond`), and automatic session recovery:
+`whynet.Dialer` manages lazy connection setup, RTT-aware **WhyTLS-Vision (0-RTT Direct Splice) ↔ WhyUDP (0-Extra-RTT Pipelined QUIC)** smart hybrid scheduling & instant failover, optional dual-plane bonding (`mode=bond`), and automatic session recovery:
 
 ```go
 package main
