@@ -186,7 +186,11 @@ func (c *Client) openTCPConn(ctx context.Context, targetAddr string) (transport.
 	//     (WhyUDP remains active for UDP datagrams & instant TCP-block failover.)
 	//   - High-RTT cross-border links (minRTT >= 65ms, e.g. 140ms AWS Sydney): WhyUDP is
 	//     Primary for 1-2 streams, bursting extra concurrent flows onto <=4 Vision TCP lanes.
-	if c.cfg.Mode == proto.ModeHybrid && tlsSt.Healthy && udpSt.RTT > 0 && udpSt.RTT < 65*time.Millisecond {
+	udpRTT := udpSt.MinRTT
+	if udpRTT <= 0 {
+		udpRTT = udpSt.RTT
+	}
+	if c.cfg.Mode == proto.ModeHybrid && udpSt.Healthy && udpRTT > 0 && udpRTT < 65*time.Millisecond {
 		if vc, err := c.openVisionTCP(ctx, targetAddr, true); err == nil {
 			return vc, nil
 		}

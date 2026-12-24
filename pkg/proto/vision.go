@@ -24,7 +24,7 @@ const (
 	// visionRawMarkerPad is the sentinel padLen (with dataLen==0) signaling switch to raw splice.
 	visionRawMarkerPad = 0xFFFF
 
-	visionIdleTTL = 55 * time.Second
+	visionIdleTTL = 30 * time.Second
 )
 
 // VisionConn wraps an authenticated WhyTLS 1-to-1 net.Conn:
@@ -383,17 +383,20 @@ func (p *VisionPool) Len() int {
 	return len(p.idle)
 }
 
-// Acquire returns a fresh pre-warmed WhyTLS connection in 0ms, or nil if empty.
+// Acquire returns a fresh, live pre-warmed WhyTLS connection in 0ms, or nil if empty.
 func (p *VisionPool) Acquire() net.Conn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pruneLocked()
-	if len(p.idle) == 0 {
-		return nil
+	for len(p.idle) > 0 {
+		last := p.idle[len(p.idle)-1]
+		p.idle = p.idle[:len(p.idle)-1]
+		if isConnAlive(last.conn) {
+			return last.conn
+		}
+		_ = last.conn.Close()
 	}
-	last := p.idle[len(p.idle)-1]
-	p.idle = p.idle[:len(p.idle)-1]
-	return last.conn
+	return nil
 }
 
 // Prewarm asynchronously dials up to target idle connections (capped by maxIdle).

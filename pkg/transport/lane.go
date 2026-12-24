@@ -32,6 +32,7 @@ type LaneStats struct {
 	Kind      LaneKind      `json:"kind"`
 	Healthy   bool          `json:"healthy"`
 	RTT       time.Duration `json:"rtt_ns"`
+	MinRTT    time.Duration `json:"min_rtt_ns"`
 	Jitter    time.Duration `json:"jitter_ns"`
 	InFlight  int64         `json:"in_flight_bytes"`
 	BytesTx   uint64        `json:"bytes_tx"`
@@ -470,6 +471,7 @@ func (l *Lane) Stats() LaneStats {
 		Kind:     l.Kind,
 		Healthy:  l.IsHealthy(),
 		RTT:      time.Duration(l.rttNs.Load()),
+		MinRTT:   time.Duration(l.minRttNs.Load()),
 		Jitter:   time.Duration(l.jitterNs.Load()),
 		InFlight: l.inFlight.Load(),
 		BytesTx:  l.bytesTx.Load(),
