@@ -52,9 +52,10 @@ type Client struct {
 	session *transport.Session
 	vision  *proto.VisionPool
 
-	activeVision atomic.Int32
-	visionBytes  atomic.Uint64
-	bondStripe   atomic.Uint64
+	activeVision    atomic.Int32
+	visionBytes     atomic.Uint64
+	visionCoolUntil atomic.Int64
+	bondStripe      atomic.Uint64
 
 	socksLn net.Listener
 	httpLn  net.Listener
@@ -191,8 +192,23 @@ func (c *Client) openTCPConn(ctx context.Context, targetAddr string) (transport.
 		udpRTT = udpSt.RTT
 	}
 	if c.cfg.Mode == proto.ModeHybrid && udpSt.Healthy && udpRTT > 0 && udpRTT < 65*time.Millisecond {
-		if vc, err := c.openVisionTCP(ctx, targetAddr, true); err == nil {
-			return vc, nil
+		visionReady := c.vision != nil && c.vision.Len() > 0
+		if visionReady {
+			if vc, err := c.openVisionTCP(ctx, targetAddr, false); err == nil {
+				return vc, nil
+			}
+		} else if c.activeVision.Load() > 0 && time.Now().UnixNano() >= c.visionCoolUntil.Load() {
+			vctx, vcancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+			vc, err := c.openVisionTCP(vctx, targetAddr, true)
+			vcancel()
+			if err == nil {
+				return vc, nil
+			}
+			if ctx.Err() == nil {
+				c.visionCoolUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
+			}
+		} else if c.vision != nil && time.Now().UnixNano() >= c.visionCoolUntil.Load() {
+			c.vision.Prewarm(c.ctx, 2)
 		}
 	}
 
