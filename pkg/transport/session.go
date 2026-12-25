@@ -269,9 +269,11 @@ func (s *Session) StartProbing(interval time.Duration) {
 				minIdle = 4 * time.Second
 				silentTimeout = 12 * time.Second
 			} else {
-				nextWait = time.Duration(8000+proto.RandIntn(8000)) * time.Millisecond
-				minIdle = 7 * time.Second
-				silentTimeout = 28 * time.Second
+				// Wide randomized idle interval (30..60s) eliminates fixed-period
+				// heartbeat fingerprints on idle TCP/UDP connections.
+				nextWait = time.Duration(30000+proto.RandIntn(30000)) * time.Millisecond
+				minIdle = 25 * time.Second
+				silentTimeout = 90 * time.Second
 			}
 
 			timer := time.NewTimer(nextWait)

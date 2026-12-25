@@ -33,12 +33,11 @@ const (
 	// (staying <= 1350B so Initial handshakes never fragment on narrow 4G/5G/PPPoE links).
 	MaxStealthUDPPacketSize = 1350
 
-	// MaxInnerQUICPacketSize caps 1-RTT QUIC payloads at 1432B so outer wire size
-	// (1432 + 19 = 1451B) fits inside BOTH quic-go's 1452B receive buffer AND 1500B
-	// IPv4/IPv6 Ethernet MTU (1451 + 48 IPv6/UDP = 1499B <= 1500B). Oversized DPLPMTUD
-	// probes (>1432B) are dropped locally so quic-go converges automatically at 1432B.
-	MaxInnerQUICPacketSize = 1432
-	MaxOuterUDPPacketSize  = MaxInnerQUICPacketSize + StealthUDPHeaderSize // 1451B
+	// MaxInnerQUICPacketSize caps 1-RTT QUIC payloads at 1420B so BOTH raw 1-RTT packets
+	// (1420 + 19 = 1439B) AND adaptive Packet FEC data/parity packets (1420 + 6 + 2 + 19 = 1447B)
+	// fit strictly inside quic-go's 1452B receive buffer AND 1500B IPv4/IPv6 Ethernet MTU!
+	MaxInnerQUICPacketSize = 1420
+	MaxOuterUDPPacketSize  = MaxInnerQUICPacketSize + StealthUDPHeaderSize // 1439B
 
 	// StealthCtrlPrefix marks authenticated internal StealthPacketConn control datagrams
 	// (0x00 is guaranteed non-QUIC because RFC 9000 Fixed Bit 0x40 is always 1).
@@ -48,10 +47,10 @@ const (
 	maxStealthPeers           = 4096
 
 	// TailDupMaxPayload caps the Adaptive QUIC Tail-Loss Guard so only small packets
-	// (QUIC Handshake, DNS, API/burst tails <= 380B) are duplicated under >=6% loss.
+	// (QUIC Handshake, DNS, API/burst tails <= 380B) are duplicated under >=2.5% loss.
 	TailDupMaxPayload = 380
-	// TailDupLossThreshold is the minimum observed channel random loss (6%) before Tail Dup activates.
-	TailDupLossThreshold = 0.06
+	// TailDupLossThreshold is the minimum observed channel random loss (2.5%) before Tail Dup activates.
+	TailDupLossThreshold = 0.025
 	// tailDupMinIntervalNs throttles TailDup to at most 1 duplicate per 3ms (~333 pkt/s)
 	// so continuous high-rate QUIC ACK streams during 300+ Mbps downloads are never doubled.
 	tailDupMinIntervalNs = int64(3 * time.Millisecond)
@@ -328,7 +327,29 @@ func DialWhyTLS(ctx context.Context, rawConn net.Conn, sni, token string, insecu
 		uCfg.InsecureSkipVerify = true
 	}
 
-	uconn := utls.UClient(rawConn, uCfg, utls.HelloChrome_Auto)
+	// Avoid JA4 contradiction: Chrome never emits h2 ALPN with an omitted SNI on a
+	// bare IP/high port. On Zero-SNI bare-IP links, strip ALPN from the TLS 1.3 spec
+	// (deterministic TLS 1.3, zero h2+no-SNI JA4 mismatch); when SNI is set, use full Chrome uTLS.
+	var uconn *utls.UConn
+	if cleanSNI == "" {
+		if spec, specErr := utls.UTLSIdToSpec(utls.HelloChrome_Auto); specErr == nil {
+			filtered := make([]utls.TLSExtension, 0, len(spec.Extensions))
+			for _, ext := range spec.Extensions {
+				if _, isALPN := ext.(*utls.ALPNExtension); isALPN {
+					continue
+				}
+				filtered = append(filtered, ext)
+			}
+			spec.Extensions = filtered
+			uconn = utls.UClient(rawConn, uCfg, utls.HelloCustom)
+			if err := uconn.ApplyPreset(&spec); err != nil {
+				return nil, fmt.Errorf("whytls apply preset: %w", err)
+			}
+		}
+	}
+	if uconn == nil {
+		uconn = utls.UClient(rawConn, uCfg, utls.HelloChrome_Auto)
+	}
 	if err := uconn.BuildHandshakeState(); err != nil {
 		return nil, fmt.Errorf("whytls build state: %w", err)
 	}
@@ -443,9 +464,9 @@ type StealthPacketConn struct {
 	key          [32]byte
 	isServer     bool
 	replay       *ReplayCache
-	bootPrefix   [4]byte
-	bootMask     [8]byte
-	saltSeq      atomic.Uint32
+	bootKey0     uint64
+	bootKey1     uint64
+	saltSeq      atomic.Uint64
 	fragSeq      atomic.Uint32
 	lossRateBits atomic.Uint64 // lock-free float64 observed channel loss rate (0..1)
 	maxSafeWire  atomic.Int32  // client lock-free discovered safe outer wire ceiling (0 = disabled)
@@ -549,9 +570,9 @@ func (s *StealthPacketConn) SetLossRate(loss float64) {
 		}
 	}
 
-	// Runtime passive size-blackhole guard: if catastrophic loss (>=60%) occurs while
+	// Runtime passive size-blackhole guard: if sustained severe loss (>=35%) occurs while
 	// small packets are still flowing cleanly, quietly probe stepped sizes without dropping QUIC.
-	if !s.isServer && loss >= 0.60 && s.maxSafeWire.Load() == 0 && s.smallRxCount.Load() >= 2 {
+	if !s.isServer && loss >= 0.35 && s.maxSafeWire.Load() == 0 && s.smallRxCount.Load() >= 2 {
 		s.maybeTriggerRuntimeBlackholeProbe()
 	}
 }
@@ -801,7 +822,7 @@ func (s *StealthPacketConn) SetPeerLossRate(addr net.Addr, loss float64) {
 	}
 	p := s.lookupPeer(addr)
 	if p == nil {
-		if loss < TailDupLossThreshold {
+		if loss < TailDupLossThreshold && loss < PktFECActivateLoss {
 			return
 		}
 		p = s.getOrCreatePeer(addr)
@@ -1015,8 +1036,10 @@ func newStealthPacketConnCore(base net.PacketConn, token string, isServer bool) 
 	if isServer {
 		s.replay = NewReplayCache(10*time.Minute, 65536)
 	}
-	_, _ = io.ReadFull(rand.Reader, s.bootPrefix[:])
-	_, _ = io.ReadFull(rand.Reader, s.bootMask[:])
+	var seed [16]byte
+	_, _ = io.ReadFull(rand.Reader, seed[:])
+	s.bootKey0 = binary.BigEndian.Uint64(seed[0:8])
+	s.bootKey1 = binary.BigEndian.Uint64(seed[8:16])
 	return s
 }
 
@@ -1034,13 +1057,16 @@ func (s *StealthPacketConn) SetWriteBuffer(bytes int) error {
 	return nil
 }
 
+// nextSalt produces a unique, full-avalanche 64-bit pseudorandom salt via a keyed
+// SplitMix64 bijective permutation (zero static prefix, zero linear counter, ~2ns/pkt,
+// guaranteed collision-free for 2^64 packets).
 func (s *StealthPacketConn) nextSalt() [8]byte {
+	x := s.saltSeq.Add(1) + s.bootKey0
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x = (x ^ (x >> 31)) ^ s.bootKey1
 	var salt [8]byte
-	copy(salt[0:4], s.bootPrefix[:])
-	binary.BigEndian.PutUint32(salt[4:8], s.saltSeq.Add(1))
-	for i := 0; i < 8; i++ {
-		salt[i] ^= s.bootMask[i]
-	}
+	binary.BigEndian.PutUint64(salt[:], x)
 	return salt
 }
 
@@ -1399,9 +1425,9 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		s.clientRAddr.Store(addr)
 	}
 
-	// DPLPMTUD safety guard: when outer packet would exceed 1451B (which overflows
-	// quic-go's 1452B receive buffer or 1500B IPv6 MTU), drop oversized DPLPMTUD probes
-	// locally so quic-go's mtuFinder converges cleanly at 1432B inner / 1451B outer!
+	// DPLPMTUD safety guard: cap 1-RTT payloads at MaxInnerQUICPacketSize (1420B) so BOTH
+	// raw packets (1439B) AND Packet FEC data/parity packets (1447B) fit strictly inside
+	// quic-go's 1452B receive buffer and 1500B IPv4/IPv6 Ethernet MTU!
 	if p[0] != StealthCtrlPrefix && len(p) > MaxInnerQUICPacketSize && s.safeWireFor(addr) == 0 {
 		return len(p), nil
 	}
@@ -1409,7 +1435,7 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	loss, fecEnc := s.peerLossAndFEC(addr)
 	isQUIC1RTT := (p[0]&0x80) == 0 && p[0] != StealthCtrlPrefix
 
-	// Extreme-Loss Adaptive QUIC Packet FEC (active ONLY when random loss >= 10%):
+	// Multi-Tier Adaptive QUIC Packet FEC (active when random loss >= 2%):
 	if fecEnc != nil && isQUIC1RTT && len(p) <= pktFECMaxDataSize {
 		if dataWire, parities := fecEnc.Encode(p); dataWire != nil {
 			err := s.writeEncodedOrFrag(dataWire, addr, false)

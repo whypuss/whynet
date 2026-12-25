@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -224,7 +225,7 @@ func (s *Server) Start() error {
 		s.tcpTLS = &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{s.tlsCert},
-			NextProtos:   []string{"http/1.1"},
+			NextProtos:   []string{"h2", "http/1.1"},
 		}
 		ln, err := net.Listen("tcp", listenAddr)
 		if err != nil {
@@ -468,6 +469,13 @@ func (s *Server) handleRawTCPConn(rawConn net.Conn) {
 	// ever reach our TLS 1.3 server. Unauthorized/replayed probes NEVER receive a
 	// ServerHello or self-signed cert — zero third-party SNI / REALITY dependency!
 	if !hasSID || !proto.VerifyStealthSessionID(s.cfg.Token, sid, s.clock.Now(), s.clock.IsCalibrated(), s.tcpReplay) {
+		m := strings.TrimSpace(s.cfg.Masquerade)
+		if strings.EqualFold(m, "decoy") || os.Getenv("WHYNET_DECOY_TLS") == "1" {
+			// Consistent Zero-Domain Decoy TLS Fallback (eliminates active-probing
+			// behavioral split between authenticated flows and unauthenticated probes):
+			s.serveDecoyTLS(rawConn, clientHelloRaw)
+			return
+		}
 		if target := s.optionalMasqueradeTarget(); target != "" {
 			s.spliceToMasquerade(rawConn, clientHelloRaw, target)
 			return
@@ -486,6 +494,62 @@ func (s *Server) handleRawTCPConn(rawConn net.Conn) {
 	}
 
 	s.handleWhyTLS(tlsConn)
+}
+
+// serveDecoyTLS completes the exact same TLS 1.3 handshake as authenticated clients
+// and serves a minimal standard HTTP/1.1 404 or HTTP/2 SETTINGS+GOAWAY response.
+// This preserves Zero-Domain / Bare-IP simplicity while eliminating the behavioral
+// distinguisher where real clients receive ServerHello and active probers hit dead silence.
+func (s *Server) serveDecoyTLS(rawConn net.Conn, clientHelloRaw []byte) {
+	defer rawConn.Close()
+	select {
+	case s.ghostSem <- struct{}{}:
+		defer func() { <-s.ghostSem }()
+	default:
+		return
+	}
+	// Non-TLS probes (e.g. raw HTTP/banner scan): close cleanly after brief drain.
+	if len(clientHelloRaw) < 6 || clientHelloRaw[0] != 0x16 || clientHelloRaw[5] != 0x01 {
+		_ = rawConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = rawConn.Write([]byte("HTTP/1.1 400 Bad Request\r\nServer: nginx\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		return
+	}
+	tlsConn := tls.Server(&prefixConn{Conn: rawConn, prefix: clientHelloRaw}, s.tcpTLS)
+	hsCtx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
+	err := tlsConn.HandshakeContext(hsCtx)
+	cancel()
+	if err != nil {
+		return
+	}
+	defer tlsConn.Close()
+
+	_ = tlsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var buf [1024]byte
+	n, err := tlsConn.Read(buf[:])
+	if err != nil || n == 0 {
+		return
+	}
+	_ = tlsConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	req := string(buf[:n])
+	if strings.HasPrefix(req, "PRI * HTTP/2.0\r\n") {
+		// Minimal valid HTTP/2 empty SETTINGS frame (9B) + GOAWAY(NO_ERROR) frame (17B).
+		h2Resp := []byte{
+			0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		}
+		_, _ = tlsConn.Write(h2Resp)
+		return
+	}
+	if strings.HasPrefix(req, "GET ") || strings.HasPrefix(req, "HEAD ") || strings.HasPrefix(req, "POST ") ||
+		strings.HasPrefix(req, "PUT ") || strings.HasPrefix(req, "OPTIONS ") {
+		body := "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+		resp := fmt.Sprintf("HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
+		if !strings.HasPrefix(req, "HEAD ") {
+			resp += body
+		}
+		_, _ = tlsConn.Write([]byte(resp))
+	}
 }
 
 // ghostBlackhole silently holds and drains an unauthorized probe for a randomized
@@ -617,6 +681,9 @@ func (s *Server) handleVisionTCP(conn net.Conn, br *bufio.Reader, addrPayload []
 		return
 	}
 	vc := proto.NewServerVisionConn(conn, br)
+	if sid, sidErr := proto.NewSessionID(); sidErr == nil {
+		vc.SetPadProfile(proto.NewWhyTLSPadProfile(s.cfg.Token, sid))
+	}
 
 	if s.streamHandler != nil {
 		s.streamHandler(s.ctx, vc, targetAddr)

@@ -152,13 +152,16 @@ func (c *Client) openVisionTCP(ctx context.Context, targetAddr string, allowCold
 			return nil, err
 		}
 	}
-	if c.vision != nil && !transport.LowMemory() && c.activeVision.Load() < 6 {
-		c.vision.Prewarm(c.ctx, 2)
+	if c.vision != nil && !transport.LowMemory() && c.activeVision.Load() < 4 {
+		c.vision.Prewarm(c.ctx, 1)
 	}
 	c.activeVision.Add(1)
 	vc := proto.NewClientVisionConn(conn, nil, targetAddr, func(tx, rx uint64) {
 		c.visionBytes.Add(tx + rx)
 	})
+	if sid, sidErr := proto.NewSessionID(); sidErr == nil {
+		vc.SetPadProfile(proto.NewWhyTLSPadProfile(c.cfg.Token, sid))
+	}
 	vc.SetOnClose(func() {
 		c.activeVision.Add(-1)
 	})
@@ -413,13 +416,9 @@ connected:
 			c.onLaneEnded(transport.LaneUDP)
 		}
 	}
-	if c.vision != nil && (c.cfg.Mode == proto.ModeTLS || c.cfg.Mode == proto.ModeHybrid || c.cfg.Mode == proto.ModeBond) {
-		prewarmN := 4
-		if transport.LowMemory() {
-			prewarmN = 1
-		}
-		c.vision.Prewarm(c.ctx, prewarmN)
-	}
+	// Avoid burst-prewarming multiple silent TLS connections at Connect() (which creates
+	// a sharp flow-burst fingerprint on ISP DPI and wastes small-NAT conntrack entries).
+	// VisionPool warms lazily on first active TCP flow.
 
 	tlsSt, udpSt := c.session.LaneSnapshot()
 	c.logger.Printf("[whynet-client] connected to tcp=%s udp=%s (mode=%s, session=%s, TLS=%v, UDP/QUIC=%v)",
@@ -459,8 +458,14 @@ func (c *Client) redialLoop(kind transport.LaneKind, ch <-chan struct{}) {
 			case <-timer.C:
 			}
 			backoff *= 2
-			if backoff > 10*time.Second {
-				backoff = 10 * time.Second
+			maxBackoff := 10 * time.Second
+			if kind == transport.LaneUDP {
+				// Back off up to 60s when UDP is blocked/throttled by ISP so we don't
+				// continuously spam failed UDP probes on carrier-filtered ports.
+				maxBackoff = 60 * time.Second
+			}
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 		}
 	}
@@ -651,7 +656,9 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 	}
 
 	helloFlags := uint8(proto.FlagPadded)
-	if os.Getenv("WHYNET_FEC") == "1" || strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "bbr3") {
+	// Auto-enable adaptive Datagram + Packet FEC by default (0% overhead on clean <2% links;
+	// automatically protects 2%+ lossy small-NAT routes). Set WHYNET_FEC=0 to disable.
+	if os.Getenv("WHYNET_FEC") != "0" {
 		helloFlags |= proto.FlagDatagramFEC | proto.FlagPacketFEC
 	}
 	helloPad := 32 + proto.RandIntn(97)

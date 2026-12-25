@@ -46,6 +46,7 @@ type VisionConn struct {
 	// TX state (protected by writeMu until txRaw becomes true).
 	writeMu    sync.Mutex
 	writesSent int
+	padProfile WhyTLSPadProfile
 	txRaw      atomic.Bool
 
 	// RX state (protected by readMu until rxRaw becomes true).
@@ -63,7 +64,11 @@ func NewServerVisionConn(conn net.Conn, r io.Reader) *VisionConn {
 	if r == nil {
 		r = conn
 	}
-	vc := &VisionConn{Conn: conn, r: r}
+	vc := &VisionConn{
+		Conn:       conn,
+		r:          r,
+		padProfile: DefaultWhyTLSPadProfile(),
+	}
 	vc.openSent.Store(true)
 	return vc
 }
@@ -77,8 +82,18 @@ func NewClientVisionConn(conn net.Conn, r io.Reader, targetAddr string, onBytes 
 		Conn:       conn,
 		r:          r,
 		targetAddr: targetAddr,
+		padProfile: DefaultWhyTLSPadProfile(),
 		onBytes:    onBytes,
 	}
+}
+
+// SetPadProfile configures the per-session dynamic Anti-TLS-in-TLS shaping profile.
+func (v *VisionConn) SetPadProfile(p WhyTLSPadProfile) {
+	v.writeMu.Lock()
+	if p.StopFrames > 0 {
+		v.padProfile = p
+	}
+	v.writeMu.Unlock()
 }
 
 // NeedHandshake reports whether the 0-RTT TypeVisionOpenTCP header has not yet been written.
@@ -155,18 +170,47 @@ func (v *VisionConn) Write(p []byte) (int, error) {
 		}
 	}
 
+	prof := v.padProfile
+	stopFrames := int(prof.StopFrames)
+	if stopFrames <= 0 {
+		stopFrames = VisionStopFrames
+	}
+	minPad := prof.MinPad
+	maxPad := prof.MaxPad
+	if minPad <= 0 {
+		minPad = 48
+	}
+	if maxPad <= minPad {
+		maxPad = minPad + 192
+	}
+
 	totalWritten := 0
 	for len(p) > 0 && !v.txRaw.Load() {
 		n := len(p)
 		if n > VisionMaxChunk {
 			n = VisionMaxChunk
 		}
+		// AnyTLS-grade Anti-TLS-in-TLS record splitting:
+		// Split initial handshake-sized writes (inner TLS ClientHello 350..2400B on write #0,
+		// or server ServerHello+Certificate bursts 1200..6500B on writes #0..2) into two
+		// uneven outer TLS 1.3 records so ML record-length classifiers cannot fingerprint TLS-in-TLS!
+		if prof.SplitFirst && ((v.writesSent == 0 && n >= 350 && n <= 2400) || (v.writesSent <= 2 && n >= 1200 && n <= 6500)) {
+			pct := 25 + RandIntn(41) // 25%..65% uneven split
+			splitAt := (n * pct) / 100
+			if splitAt >= 64 && n-splitAt >= 64 {
+				n = splitAt
+			}
+		}
+
 		padLen := 0
-		if n >= 32 && n <= 6144 {
-			padLen = 32 + RandIntn(193)
+		if n <= 6500 {
+			padLen = minPad + RandIntn(maxPad-minPad+1)
+			if padLen > 1024 {
+				padLen = 1024
+			}
 		}
 		v.writesSent++
-		switchToRaw := v.writesSent >= VisionStopFrames
+		switchToRaw := v.writesSent >= stopFrames
 		markerLen := 0
 		if switchToRaw {
 			markerLen = 4
@@ -202,6 +246,13 @@ func (v *VisionConn) Write(p []byte) (int, error) {
 		v.openSent.Store(true)
 		if switchToRaw {
 			v.txRaw.Store(true)
+		} else if v.writesSent == 1 && prof.ChaffProb > 0 && RandIntn(100) < prof.ChaffProb {
+			// Optional 0-data decoy padding record (100% wire-compatible with VisionConn.Read).
+			chaffLen := 32 + RandIntn(161)
+			chaff := make([]byte, 4+chaffLen)
+			binary.BigEndian.PutUint16(chaff[2:4], uint16(chaffLen))
+			_, _ = rand.Read(chaff[4:])
+			_, _ = v.Conn.Write(chaff)
 		}
 		totalWritten += n
 		p = p[n:]
