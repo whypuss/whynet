@@ -325,7 +325,7 @@ func (s *Server) Close() error {
 
 func (s *Server) optionalMasqueradeTarget() string {
 	m := strings.TrimSpace(s.cfg.Masquerade)
-	if m == "" {
+	if m == "" || strings.EqualFold(m, "decoy") || strings.EqualFold(m, "blackhole") {
 		return ""
 	}
 	if strings.Contains(m, "://") {
@@ -470,17 +470,18 @@ func (s *Server) handleRawTCPConn(rawConn net.Conn) {
 	// ServerHello or self-signed cert — zero third-party SNI / REALITY dependency!
 	if !hasSID || !proto.VerifyStealthSessionID(s.cfg.Token, sid, s.clock.Now(), s.clock.IsCalibrated(), s.tcpReplay) {
 		m := strings.TrimSpace(s.cfg.Masquerade)
-		if strings.EqualFold(m, "decoy") || os.Getenv("WHYNET_DECOY_TLS") == "1" {
-			// Consistent Zero-Domain Decoy TLS Fallback (eliminates active-probing
-			// behavioral split between authenticated flows and unauthenticated probes):
-			s.serveDecoyTLS(rawConn, clientHelloRaw)
+		if strings.EqualFold(m, "blackhole") || os.Getenv("WHYNET_GHOST_BLACKHOLE") == "1" {
+			s.ghostBlackhole(rawConn)
 			return
 		}
 		if target := s.optionalMasqueradeTarget(); target != "" {
 			s.spliceToMasquerade(rawConn, clientHelloRaw, target)
 			return
 		}
-		s.ghostBlackhole(rawConn)
+		// Default Zero-Domain Decoy TLS Fallback: completes the exact same TLS 1.3
+		// handshake as authenticated clients and responds with a standard nginx 404 /
+		// HTTP/2 GOAWAY, eliminating active-probing behavioral discrepancy on bare-IP nodes.
+		s.serveDecoyTLS(rawConn, clientHelloRaw)
 		return
 	}
 

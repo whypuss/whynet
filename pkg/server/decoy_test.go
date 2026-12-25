@@ -14,12 +14,13 @@ import (
 	"github.com/whypuss/whynet/pkg/proto"
 )
 
-func TestDecoyTLSAntiActiveProbingAndZeroSNIAuth(t *testing.T) {
+func TestDefaultDecoyTLSAntiActiveProbingAndZeroSNIAuth(t *testing.T) {
+	// Default server config (Masquerade == "") MUST serve Decoy TLS to active probers
+	// so bare-IP small NAT nodes have consistent TLS behavior out of the box!
 	srv, err := New(&proto.ServerConfig{
-		Listen:     "127.0.0.1:0",
-		Token:      "decoy-test-token-1234",
-		Mode:       proto.ModeHybrid,
-		Masquerade: "decoy",
+		Listen: "127.0.0.1:0",
+		Token:  "decoy-test-token-1234",
+		Mode:   proto.ModeHybrid,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -30,14 +31,13 @@ func TestDecoyTLSAntiActiveProbingAndZeroSNIAuth(t *testing.T) {
 	defer srv.Close()
 
 	// 1. Unauthenticated active prober sends a standard TLS 1.3 ClientHello + HTTP GET:
-	//    Server MUST complete the same TLS 1.3 handshake and reply with a standard HTTP 404
-	//    (NO silent ghostBlackhole discrepancy!).
+	//    Server MUST complete the same TLS 1.3 handshake and reply with a standard HTTP 404.
 	probeConn, err := tls.Dial("tcp", srv.TCPAddr(), &tls.Config{
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS13,
 	})
 	if err != nil {
-		t.Fatalf("expected decoy TLS handshake to succeed for active prober, got: %v", err)
+		t.Fatalf("expected default decoy TLS handshake to succeed for active prober, got: %v", err)
 	}
 	defer probeConn.Close()
 	_ = probeConn.SetDeadline(time.Now().Add(3 * time.Second))
@@ -46,7 +46,7 @@ func TestDecoyTLSAntiActiveProbingAndZeroSNIAuth(t *testing.T) {
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(probeConn), nil)
 	if err != nil {
-		t.Fatalf("expected standard HTTP response from decoy TLS, got: %v", err)
+		t.Fatalf("expected standard HTTP response from default decoy TLS, got: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 404 {
@@ -57,7 +57,7 @@ func TestDecoyTLSAntiActiveProbingAndZeroSNIAuth(t *testing.T) {
 		t.Fatalf("unexpected decoy body: %q", string(bodyBytes))
 	}
 
-	// 2. Authenticated Zero-SNI client (HelloGolang) MUST pass Ghost Gate and complete WhyTLS handshake!
+	// 2. Authenticated Zero-SNI client MUST pass Ghost Gate and complete WhyTLS handshake!
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	rawConn, err := net.DialTimeout("tcp", srv.TCPAddr(), 5*time.Second)
